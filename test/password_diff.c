@@ -37,6 +37,19 @@ void logmsg(int loglevel, const char *fmt, ...)
 	log_count++;
 }
 
+/* PPS Mais Brasil: a rental dropped by add_submit() reaches the connector via
+ * send_proc(); record the request instead of queueing it. */
+static int queued_msgs;
+static char last_queued[256];
+
+void _queue_proc(proc_instance_t *pi, const char *msg, const char *file,
+		 const char *func, const int line)
+{
+	(void)pi; (void)file; (void)func; (void)line;
+	snprintf(last_queued, sizeof(last_queued), "%s", msg);
+	queued_msgs++;
+}
+
 /* add_submit() can announce a new difficulty, which reaches the message queue
  * and the JSON encoder. A pinned client must never get that far, so these
  * stand-ins abort rather than pretend to send. */
@@ -497,6 +510,46 @@ static void test_ignored_token_detector(void)
 	assert(password_requested_diff("d=128 diff=256") == 256);
 }
 
+/* PPS Mais Brasil: in proxy mode a rental is billed at its useragent floor.
+ * When the upstream difficulty is below that floor, add_submit() must drop
+ * the client instead of lowering it; at or above the floor nothing happens. */
+static void test_rental_below_upstream_dropped(void)
+{
+	stratum_instance_t client;
+	worker_instance_t worker;
+	user_instance_t user;
+	sdata_t sdata;
+	workbase_t wb;
+
+	ckpool.proxy = true;
+
+	setup_client(&client, &sdata, &wb, &worker, &user);
+	client.id = 42;
+	client.rental_diff = true;
+	client.diff = client.old_diff = client.suggest_diff = 500000;
+	client.base_suggest_diff = 500000;
+	wb.diff = 100000; /* upstream credits shares at 100k */
+	queued_msgs = 0;
+	last_queued[0] = '\0';
+	add_submit(&client, 500000, true, true);
+	assert(queued_msgs == 1);
+	assert(!strncmp(last_queued, "dropclient=42,", 14));
+	assert(client.diff == 500000);
+
+	setup_client(&client, &sdata, &wb, &worker, &user);
+	client.id = 43;
+	client.rental_diff = true;
+	client.diff = client.old_diff = client.suggest_diff = 500000;
+	client.base_suggest_diff = 500000;
+	client.pinned_diff = true; /* keep vardiff out of this case */
+	wb.diff = 1000000; /* upstream at or above the floor: keep mining */
+	queued_msgs = 0;
+	add_submit(&client, 500000, true, true);
+	assert(queued_msgs == 0);
+
+	ckpool.proxy = false;
+}
+
 int main(void)
 {
 	ckpool.mindiff = POOL_MINDIFF;
@@ -516,6 +569,7 @@ int main(void)
 	test_useragent_order_and_clamp();
 	test_reauth_unpinned_untouched();
 	test_repin_logs_suggest_again();
+	test_rental_below_upstream_dropped();
 	puts("password_diff: all OK");
 	return 0;
 }

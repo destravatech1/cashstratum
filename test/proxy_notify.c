@@ -70,6 +70,19 @@ void sv2_jdc_pool_tip_clear(int __maybe_unused proxy_id) {}
 void sv2_noise_session_free(sv2_noise_session_t __maybe_unused *s) {}
 #endif
 
+/* PPS Mais Brasil: what configure_stratum() sends to the upstream */
+static char last_sent[512];
+bool _send_yyjson_msg(connsock_t __maybe_unused *cs, yyjson_mut_doc *doc,
+		      const char __maybe_unused *file, const char __maybe_unused *func,
+		      const int __maybe_unused line)
+{
+	char *out = yyjson_mut_write(doc, 0, NULL);
+
+	snprintf(last_sent, sizeof(last_sent), "%s", out ? out : "");
+	free(out);
+	return true;
+}
+
 #define PREVHASH "00000000000000000a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef"
 #define MERKLE "f0e1d2c3b4a5968778695a4b3c2d1e0f00112233445566778899aabbccddeeff"
 
@@ -190,6 +203,46 @@ static void test_notify_eviction(gdata_t *gdata, proxy_instance_t *a, proxy_inst
 	assert(ni && ni->source->key == ((int64_t)b->id << 32 | (uint32_t)b->subid));
 }
 
+/* PPS Mais Brasil: version rolling is negotiated with the upstream before
+ * subscribe, and only the mask the upstream grants (within ours) is kept. */
+static void test_configure_version_rolling(proxy_instance_t *proxi)
+{
+	connsock_t cs = {0};
+
+	ckpool.version_mask = 0x1fffe000;
+
+	upstream_line = "{\"id\":1,\"result\":{\"version-rolling\":true,\"version-rolling.mask\":\"1fffe000\"},\"error\":null}";
+	configure_stratum(&cs, proxi);
+	assert(strstr(last_sent, "\"mining.configure\""));
+	assert(strstr(last_sent, "\"version-rolling.mask\":\"1fffe000\""));
+	assert(proxi->version_rolling && proxi->vr_mask == 0x1fffe000);
+
+	/* A narrower upstream mask is intersected with ours */
+	upstream_line = "{\"id\":1,\"result\":{\"version-rolling\":true,\"version-rolling.mask\":\"00ffe000\"},\"error\":null}";
+	configure_stratum(&cs, proxi);
+	assert(proxi->version_rolling && proxi->vr_mask == 0x00ffe000);
+
+	/* Refused, or an error: version rolling stays off */
+	upstream_line = "{\"id\":1,\"result\":{\"version-rolling\":false},\"error\":null}";
+	configure_stratum(&cs, proxi);
+	assert(!proxi->version_rolling && proxi->vr_mask == 0);
+	upstream_line = "{\"id\":1,\"result\":null,\"error\":[20,\"Unknown method\",null]}";
+	configure_stratum(&cs, proxi);
+	assert(!proxi->version_rolling);
+
+	/* No answer at all: off, and the connection is still usable */
+	upstream_line = NULL;
+	configure_stratum(&cs, proxi);
+	assert(!proxi->version_rolling);
+
+	/* Our own miners don't roll: nothing is sent */
+	ckpool.version_mask = 0;
+	last_sent[0] = '\0';
+	configure_stratum(&cs, proxi);
+	assert(!last_sent[0] && !proxi->version_rolling);
+	free(cs.buf);
+}
+
 int main(void)
 {
 	proxy_instance_t a = {0}, b = {0};
@@ -205,6 +258,7 @@ int main(void)
 	test_notify_hex(&a);
 	test_subscribe_enonce1(&a);
 	test_notify_eviction(&gdata, &a, &b);
+	test_configure_version_rolling(&a);
 	puts("proxy_notify: all OK");
 	return 0;
 }

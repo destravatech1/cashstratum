@@ -198,6 +198,9 @@ struct proxy_instance {
 	tv_t total_last_decay;
 
 	bool no_params; /* Doesn't want any parameters on subscribe */
+	bool version_rolling; /* Upstream accepted BIP310 version rolling */
+	uint32_t vr_mask; /* Version rolling mask granted by the upstream */
+	bool vr_warned; /* Already logged a version rolling mismatch */
 
 	bool global;	/* Part of the global list of proxies */
 	bool disabled; /* Subproxy no longer to be used */
@@ -910,6 +913,87 @@ out:
 	return ret;
 }
 
+/* Negotiate BIP310 version rolling with the upstream pool before subscribing.
+ * Miners on the proxy roll version bits (ASICBoost); without this the rolled
+ * bits are dropped in proxy_send and the upstream rejects those shares while
+ * they were accepted locally. Lines that are not the configure response are
+ * queued for later parsing. Upstreams that don't answer simply leave version
+ * rolling off. cs semaphore must be held. */
+static void configure_stratum(connsock_t *cs, proxy_instance_t *proxi)
+{
+	yyjson_mut_val *root, *params, *exts, *opts;
+	yyjson_mut_doc *req;
+	char mask[16];
+	int tries;
+
+	proxi->version_rolling = false;
+	proxi->vr_mask = 0;
+	if (!ckpool.version_mask)
+		return;
+	snprintf(mask, sizeof(mask), "%08x", ckpool.version_mask);
+	req = yyjson_mut_doc_new(&ckyyalc);
+	root = yyjson_mut_obj(req);
+	yyjson_mut_doc_set_root(req, root);
+	yyjson_mut_obj_add_int(req, root, "id", 1);
+	yyjson_mut_obj_add_str(req, root, "method", "mining.configure");
+	params = yyjson_mut_arr(req);
+	exts = yyjson_mut_arr(req);
+	yyjson_mut_arr_add_str(req, exts, "version-rolling");
+	yyjson_mut_arr_append(params, exts);
+	opts = yyjson_mut_obj(req);
+	yyjson_mut_obj_add_strcpy(req, opts, "version-rolling.mask", mask);
+	yyjson_mut_obj_add_int(req, opts, "version-rolling.min-bit-count", 2);
+	yyjson_mut_arr_append(params, opts);
+	yyjson_mut_obj_add_val(req, root, "params", params);
+	if (!send_yyjson_msg(cs, req)) {
+		yyjson_mut_doc_free(req);
+		LOGNOTICE("Proxy %d:%d %s failed to send mining.configure",
+			  proxi->id, proxi->subid, proxi->url);
+		return;
+	}
+	yyjson_mut_doc_free(req);
+
+	for (tries = 0; tries < 3; tries++) {
+		yyjson_val *res_val = NULL, *err_val = NULL, *idv, *tmp;
+		yyjson_doc *val;
+		char *buf;
+
+		if (!(buf = new_proxy_line(cs)))
+			break;
+		val = yyjson_msg_result(buf, &res_val, &err_val);
+		idv = val ? yyjson_obj_get(yyjson_doc_get_root(val), "id") : NULL;
+		if (!idv || !yyjson_is_int(idv) || yyjson_get_int(idv) != 1) {
+			/* Not our response: keep it for the normal parsers */
+			append_proxy_line(proxi, buf);
+			free(buf);
+			if (val)
+				yyjson_doc_free(val);
+			continue;
+		}
+		if (res_val && yyjson_is_obj(res_val)) {
+			tmp = yyjson_obj_get(res_val, "version-rolling");
+			if (tmp && yyjson_is_true(tmp)) {
+				uint32_t granted = ckpool.version_mask;
+
+				tmp = yyjson_obj_get(res_val, "version-rolling.mask");
+				if (tmp && yyjson_is_str(tmp) &&
+				    !parse_version_mask(yyjson_get_str(tmp), &granted))
+					granted = 0;
+				proxi->vr_mask = granted & ckpool.version_mask;
+				proxi->version_rolling = proxi->vr_mask != 0;
+			}
+		}
+		LOGNOTICE("Proxy %d:%d %s version rolling %s (mask %08x)",
+			  proxi->id, proxi->subid, proxi->url,
+			  proxi->version_rolling ? "enabled" : "refused", proxi->vr_mask);
+		free(buf);
+		yyjson_doc_free(val);
+		return;
+	}
+	LOGNOTICE("Proxy %d:%d %s did not answer mining.configure: version rolling off",
+		  proxi->id, proxi->subid, proxi->url);
+}
+
 /* cs semaphore must be held */
 static bool subscribe_stratum(connsock_t *cs, proxy_instance_t *proxi)
 {
@@ -917,6 +1001,8 @@ static bool subscribe_stratum(connsock_t *cs, proxy_instance_t *proxi)
 	bool ret = false;
 
 retry:
+	/* PPS Mais Brasil: (re)negotiate version rolling on every fresh connection */
+	configure_stratum(cs, proxi);
 	/* Attempt to connect with the client description g*/
 	if (!proxi->no_params) {
 		req = yyjson_mut_pack("{s:i,s:s,s:[s]}",
@@ -2686,6 +2772,24 @@ static void *proxy_send(void __maybe_unused *arg)
 				"id", share_id,
 				"method", "mining.submit");
 		yyjson_mut_doc_set_root(doc, root);
+		{
+			/* BIP310: forward the miner's rolled version bits as the
+			 * sixth submit parameter when the upstream granted them. */
+			uint32_t vbits = 0;
+
+			yyjson_mut_obj_get_uint32(&vbits, sroot, "version_mask");
+			if (vbits && subproxy->version_rolling && !(vbits & ~subproxy->vr_mask)) {
+				char vhex[16];
+
+				snprintf(vhex, sizeof(vhex), "%08x", vbits);
+				yyjson_mut_arr_add_strcpy(doc, yyjson_mut_obj_get(root, "params"), vhex);
+			} else if (vbits && !subproxy->vr_warned) {
+				subproxy->vr_warned = true;
+				LOGWARNING("Proxy %d:%d %s share with version bits %08x but upstream %s: it will likely be rejected",
+					   subproxy->id, subproxy->subid, subproxy->url, vbits,
+					   subproxy->version_rolling ? "mask does not cover them" : "has no version rolling");
+			}
+		}
 		add_yyjson_msgq(&csmsgq, subproxy, doc);
 		send_json_msgq(gdata, &csmsgq);
 	}

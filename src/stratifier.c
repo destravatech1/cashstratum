@@ -3955,6 +3955,10 @@ static void update_diff(const char *cmd)
 		if (client->subproxyid != subid)
 			continue;
 		if (client->diff > diff) {
+			/* PPS Mais Brasil: rentals are never lowered below their
+			 * floor; add_submit drops them on their next share. */
+			if (client->rental_diff && client->base_suggest_diff > diff)
+				continue;
 			client->diff = diff;
 			stratum_send_diff(sdata, client);
 		}
@@ -7856,6 +7860,20 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 	 * alter diff ourselves. */
 	if (ckpool.node)
 		return;
+
+	/* PPS Mais Brasil: a rental (NiceHash, MRR, Braiins Hashpower) is billed
+	 * at its floor difficulty. When the upstream credits shares below that
+	 * floor, every rental share is paid at a fraction of what was bought.
+	 * Never take a rental below its floor in proxy mode: drop it instead, so
+	 * the rental fails over and stops being billed for work the upstream
+	 * will not pay for. */
+	if (ckpool.proxy && client->rental_diff && client->base_suggest_diff &&
+	    network_diff < (double)client->base_suggest_diff) {
+		LOGWARNING("Dropping rental client %s: upstream diff %.0f below rental floor %"PRId64,
+			   client->identity, network_diff, client->base_suggest_diff);
+		connector_drop_reason(client, DR_OTHER);
+		return;
+	}
 
 	/* A difficulty pinned by the password is never re-targeted. Return
 	 * before touching ssdc/ldc; parse_authorise() restarts the window if
