@@ -9801,7 +9801,7 @@ out_nowb:
 	 * this was the one submitted field ckpool discarded after use. */
 	snprintf(version_mask_hex, sizeof(version_mask_hex), "%08x", version_mask32);
 
-	doc = yyjson_mut_pack("{sIsIsssssssssfsfsssbsssissssssssssssssssss}",
+	doc = yyjson_mut_pack("{sIsIsssssssssfsfsssbsssisssssssssssssssssssisi}",
 		"workinfoid", id,
 		"clientid", ckpool.remote ? client->virtualid : client->id,
 		"enonce1", client->enonce1,
@@ -9825,7 +9825,15 @@ out_nowb:
 		/* Appended last on purpose: a consumer reading this record by key
 		 * is unaffected, and one reading positionally keeps every
 		 * existing index. */
-		"version_mask", version_mask_hex);
+		"version_mask", version_mask_hex,
+		/* ppsmaisbrasil: the upstream (proxy id / subproxy id) this share
+		 * was submitted to. In proxy mode the stratifier can move clients to
+		 * another upstream on its own (dead_proxyid -> check_bestproxy), so
+		 * the consumer needs it per share to credit the right buyer.
+		 * Appended after version_mask so positional readers keep their
+		 * indices. */
+		"proxyid", client->proxyid,
+		"subproxyid", client->subproxyid);
 
 	if (ckpool.logshares) {
 		fp = fopen(fname, "ae");
