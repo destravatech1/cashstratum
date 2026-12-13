@@ -7508,6 +7508,121 @@ static void apply_password_diff(stratum_instance_t *client, const char *pass)
 }
 
 /* Needs to be entered with client holding a ref count. */
+/* PPS Mais Brasil: username allowlist ("userlist" in the config).
+ *
+ * The file holds one allowed username per line (case-insensitive, blank lines
+ * and lines starting with '#' ignored). A worker "eduardo.bitaxe1" is checked
+ * by its username "eduardo", the part before the first '.'. The file is written
+ * by the pool's own panel and is reloaded when its mtime changes, checked at
+ * most every USERLIST_RECHECK seconds, so a new username works within seconds
+ * without restarting the proxy.
+ *
+ * Fail closed: with "userlist" configured and the file missing or unreadable,
+ * every new authorisation is refused, since paying for work from usernames the
+ * pool cannot attribute is exactly what this guards against. Clients already
+ * authorised are not affected. */
+#define USERLIST_RECHECK 10
+#define USERLIST_MAXNAME 128
+
+static pthread_mutex_t userlist_lock = PTHREAD_MUTEX_INITIALIZER;
+static char **userlist_names;
+static int userlist_count;
+static bool userlist_loaded;
+static time_t userlist_mtime;
+static time_t userlist_checked;
+
+static int userlist_cmp(const void *a, const void *b)
+{
+	return strcmp(*(char * const *)a, *(char * const *)b);
+}
+
+static void userlist_lower(char *s)
+{
+	for (; *s; s++)
+		*s = tolower((unsigned char)*s);
+}
+
+/* Must be called with userlist_lock held. */
+static void userlist_reload(const struct stat *st)
+{
+	char line[USERLIST_MAXNAME + 2], **names = NULL;
+	int count = 0, cap = 0, i;
+	FILE *fp;
+
+	fp = fopen(ckpool.userlist, "re");
+	if (!fp) {
+		LOGWARNING("Username allowlist %s unreadable: refusing new authorisations", ckpool.userlist);
+		userlist_loaded = false;
+		return;
+	}
+	while (fgets(line, sizeof(line), fp)) {
+		char *p = line, *e;
+
+		while (*p && isspace((unsigned char)*p))
+			p++;
+		e = p + strlen(p);
+		while (e > p && isspace((unsigned char)e[-1]))
+			*--e = '\0';
+		if (!*p || *p == '#')
+			continue;
+		if (count == cap) {
+			cap = cap ? cap * 2 : 64;
+			names = realloc(names, sizeof(char *) * cap);
+			if (unlikely(!names))
+				quit(1, "Failed to realloc userlist");
+		}
+		names[count] = strdup(p);
+		userlist_lower(names[count]);
+		count++;
+	}
+	fclose(fp);
+	if (count)
+		qsort(names, count, sizeof(char *), userlist_cmp);
+	for (i = 0; i < userlist_count; i++)
+		free(userlist_names[i]);
+	free(userlist_names);
+	userlist_names = names;
+	userlist_count = count;
+	userlist_mtime = st->st_mtime;
+	userlist_loaded = true;
+	LOGNOTICE("Username allowlist loaded: %d username(s)", count);
+}
+
+/* True when the worker name's username is allowed (always true without a userlist). */
+static bool userlist_allows(const char *workername)
+{
+	char base[USERLIST_MAXNAME + 1], *key = base;
+	struct stat st;
+	time_t now;
+	bool ret;
+	size_t n;
+
+	if (!ckpool.userlist)
+		return true;
+	n = strcspn(workername, ".");
+	if (!n || n > USERLIST_MAXNAME)
+		return false;
+	memcpy(base, workername, n);
+	base[n] = '\0';
+	userlist_lower(base);
+
+	pthread_mutex_lock(&userlist_lock);
+	now = time(NULL);
+	if (!userlist_loaded || now - userlist_checked >= USERLIST_RECHECK) {
+		userlist_checked = now;
+		if (stat(ckpool.userlist, &st)) {
+			if (userlist_loaded)
+				LOGWARNING("Username allowlist %s missing: refusing new authorisations", ckpool.userlist);
+			userlist_loaded = false;
+		} else if (!userlist_loaded || st.st_mtime != userlist_mtime)
+			userlist_reload(&st);
+	}
+	ret = userlist_loaded && userlist_count &&
+	      bsearch(&key, userlist_names, userlist_count, sizeof(char *), userlist_cmp);
+	pthread_mutex_unlock(&userlist_lock);
+	return ret;
+}
+
 static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_val,
 			    yyjson_mut_doc **err_doc)
 {
@@ -7536,6 +7651,15 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 	name_error = workername_error(buf);
 	if (name_error) {
 		*err_doc = yyjson_string(name_error);
+		goto out;
+	}
+	/* Refused before generate_user() so an unknown name leaves no user
+	 * record or stats file behind. */
+	if (!userlist_allows(buf)) {
+		LOGNOTICE("Client %s %s refused: username of worker %s is not registered",
+			  client->identity, client->address, buf);
+		*err_doc = yyjson_string("Unknown username - create it in the pool panel first");
+		client->dropped = true;
 		goto out;
 	}
 	pass = yyjson_mut_get_str(yyjson_mut_arr_get(params_val, 1));

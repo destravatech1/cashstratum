@@ -1965,6 +1965,9 @@ static void parse_config(void)
 	} else
 		LOGNOTICE("useragent_diff built-in table: nicehash, miningrigrentals, mrr-hash, braiins/hashpower (mindiff_overrides keys nicehash, miningrigrentals, braiins adjust the values)");
 	yyjson_obj_get_string(&ckpool.logdir, json_conf, "logdir");
+	yyjson_obj_get_string(&ckpool.userlist, json_conf, "userlist");
+	if (ckpool.userlist)
+		LOGNOTICE("Username allowlist enabled: %s (unknown usernames are refused)", ckpool.userlist);
 	yyjson_obj_get_int(&ckpool.maxclients, json_conf, "maxclients");
 	yyjson_obj_get_int64(&ckpool.maxsendqueue, json_conf, "maxsendqueue");
 	yyjson_obj_get_int(&ckpool.maxusers, json_conf, "maxusers");

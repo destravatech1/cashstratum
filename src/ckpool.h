@@ -162,6 +162,10 @@ struct ckpool_instance {
 	gid_t gr_gid;
 	/* Directory where logs are written */
 	char *logdir;
+	/* PPS Mais Brasil: optional allowlist of usernames (one per line, the part
+	 * before the first '.' of the worker name). When set, unknown usernames are
+	 * refused at mining.authorize. */
+	char *userlist;
 	/* Logfile */
 	char *logfilename;
 	FILE *logfp;
