@@ -6292,6 +6292,21 @@ static int64_t password_requested_diff(const char *pass)
 		if (prefix && isdigit((unsigned char)p[prefix])) {
 			errno = 0;
 			value = strtoll(p + prefix, &end, 10);
+			/* PPS Mais Brasil: k/M/G suffix (decimal, any case) so a miner
+			 * can write d=1k, d=64k, d=1M, d=10M instead of long numbers. */
+			if (!errno && end + 1 == token_end && value > 0) {
+				long long mult = 0;
+
+				switch (*end) {
+				case 'k': case 'K': mult = 1000LL; break;
+				case 'm': case 'M': mult = 1000000LL; break;
+				case 'g': case 'G': mult = 1000000000LL; break;
+				}
+				if (mult && value <= LLONG_MAX / mult) {
+					value *= mult;
+					end++;
+				}
+			}
 			if (!errno && end == token_end && value > 0) {
 				requested = value;
 				/* Preserve long-form precedence for valid tokens. */

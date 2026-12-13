@@ -254,7 +254,7 @@ static void test_reauth_unpins_plain(void)
 	/* Pinning again works, and dropping it again restores the same state. */
 	assert(!reauth(&client, "d=512"));
 	assert(client.pinned_diff && client.diff == 512 && client.suggest_diff == 512);
-	assert(reauth(&client, "d=10M"));
+	assert(reauth(&client, "d=1e8"));
 	assert(!client.pinned_diff && client.suggest_diff == 0 && client.diff == ckpool.startdiff);
 }
 
@@ -482,13 +482,14 @@ static void test_repin_logs_suggest_again(void)
 static void test_ignored_token_detector(void)
 {
 	static const char *const ignored[] = {
-		"d=10M", "D=100000000", "d=1e8", "diff=", "d=0", "d=-5",
-		"DIFF=64", "x,d=10M", "x;D=5", "x d=abc", "x\td=", "d= 1",
-		"diff=512.5", "d=999999999999999999999999",
+		"D=100000000", "d=1e8", "diff=", "d=0", "d=-5",
+		"DIFF=64", "x;D=5", "x d=abc", "x\td=", "d= 1",
+		"diff=512.5", "d=999999999999999999999999", "d=1.5M", "d=10MB", "d=k",
 	};
 	static const char *const accepted[] = {
 		"x", "", "d=64", "diff=64", "worker_id=64", "pwd=64", "notdiff=64",
 		"x,worker_id=64", "d=64,D=10M", "D=10M;diff=64", "id=5", "dd=5",
+		"d=10M", "x,d=10M", "d=1k", "d=64K",
 	};
 	unsigned int i;
 
@@ -508,6 +509,14 @@ static void test_ignored_token_detector(void)
 	assert(password_requested_diff("d=64") == 64);
 	assert(password_requested_diff("D=64") == 0);
 	assert(password_requested_diff("d=128 diff=256") == 256);
+	/* PPS Mais Brasil: k/M/G suffixes */
+	assert(password_requested_diff("d=1k") == 1000);
+	assert(password_requested_diff("d=64K") == 64000);
+	assert(password_requested_diff("d=1M") == 1000000);
+	assert(password_requested_diff("d=10m") == 10000000);
+	assert(password_requested_diff("diff=2G") == 2000000000LL);
+	assert(password_requested_diff("d=1.5M") == 0);
+	assert(password_requested_diff("d=10MB") == 0);
 }
 
 /* PPS Mais Brasil: in proxy mode a rental is billed at its useragent floor.
