@@ -7524,13 +7524,8 @@ static void apply_password_diff(stratum_instance_t *client, const char *pass)
 #define USERLIST_RECHECK 10
 #define USERLIST_MAXNAME 128
 
-typedef struct userlist_entry {
-	char *name;
-	int64_t diff;	/* fixed difficulty for this username, 0 = automatic (vardiff) */
-} userlist_entry_t;
-
 static pthread_mutex_t userlist_lock = PTHREAD_MUTEX_INITIALIZER;
-static userlist_entry_t *userlist_names;
+static char **userlist_names;
 static int userlist_count;
 static bool userlist_loaded;
 static time_t userlist_mtime;
@@ -7538,7 +7533,7 @@ static time_t userlist_checked;
 
 static int userlist_cmp(const void *a, const void *b)
 {
-	return strcmp(((const userlist_entry_t *)a)->name, ((const userlist_entry_t *)b)->name);
+	return strcmp(*(char * const *)a, *(char * const *)b);
 }
 
 static void userlist_lower(char *s)
@@ -7550,8 +7545,7 @@ static void userlist_lower(char *s)
 /* Must be called with userlist_lock held. */
 static void userlist_reload(const struct stat *st)
 {
-	char line[USERLIST_MAXNAME + 32];
-	userlist_entry_t *names = NULL;
+	char line[USERLIST_MAXNAME + 2], **names = NULL;
 	int count = 0, cap = 0, i;
 	FILE *fp;
 
@@ -7571,31 +7565,21 @@ static void userlist_reload(const struct stat *st)
 			*--e = '\0';
 		if (!*p || *p == '#')
 			continue;
-		/* Optional second field: "username difficulty" */
-		e = p + strcspn(p, " \t");
-		int64_t diff = 0;
-		if (*e) {
-			*e++ = '\0';
-			diff = strtoll(e, NULL, 10);
-			if (diff < 0)
-				diff = 0;
-		}
 		if (count == cap) {
 			cap = cap ? cap * 2 : 64;
-			names = realloc(names, sizeof(userlist_entry_t) * cap);
+			names = realloc(names, sizeof(char *) * cap);
 			if (unlikely(!names))
 				quit(1, "Failed to realloc userlist");
 		}
-		names[count].name = strdup(p);
-		names[count].diff = diff;
-		userlist_lower(names[count].name);
+		names[count] = strdup(p);
+		userlist_lower(names[count]);
 		count++;
 	}
 	fclose(fp);
 	if (count)
-		qsort(names, count, sizeof(userlist_entry_t), userlist_cmp);
+		qsort(names, count, sizeof(char *), userlist_cmp);
 	for (i = 0; i < userlist_count; i++)
-		free(userlist_names[i].name);
+		free(userlist_names[i]);
 	free(userlist_names);
 	userlist_names = names;
 	userlist_count = count;
@@ -7604,18 +7588,15 @@ static void userlist_reload(const struct stat *st)
 	LOGNOTICE("Username allowlist loaded: %d username(s)", count);
 }
 
-/* True when the worker name's username is allowed (always true without a userlist).
- * *diff gets the username's fixed difficulty from the list (0 = automatic). */
-static bool userlist_allows(const char *workername, int64_t *diff)
+/* True when the worker name's username is allowed (always true without a userlist). */
+static bool userlist_allows(const char *workername)
 {
-	char base[USERLIST_MAXNAME + 1];
-	userlist_entry_t key = { base, 0 }, *hit = NULL;
+	char base[USERLIST_MAXNAME + 1], *key = base;
 	struct stat st;
 	time_t now;
 	bool ret;
 	size_t n;
 
-	*diff = 0;
 	if (!ckpool.userlist)
 		return true;
 	n = strcspn(workername, ".");
@@ -7636,11 +7617,8 @@ static bool userlist_allows(const char *workername, int64_t *diff)
 		} else if (!userlist_loaded || st.st_mtime != userlist_mtime)
 			userlist_reload(&st);
 	}
-	if (userlist_loaded && userlist_count)
-		hit = bsearch(&key, userlist_names, userlist_count, sizeof(userlist_entry_t), userlist_cmp);
-	ret = hit != NULL;
-	if (hit)
-		*diff = hit->diff;
+	ret = userlist_loaded && userlist_count &&
+	      bsearch(&key, userlist_names, userlist_count, sizeof(char *), userlist_cmp);
 	pthread_mutex_unlock(&userlist_lock);
 	return ret;
 }
@@ -7652,7 +7630,6 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 	const char *buf, *pass, *name_error;
 	bool ret = false, was_pinned;
 	int arr_size;
-	int64_t userlist_diff = 0;
 	ts_t now;
 
 	if (unlikely(!yyjson_mut_is_arr(params_val))) {
@@ -7678,7 +7655,7 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 	}
 	/* Refused before generate_user() so an unknown name leaves no user
 	 * record or stats file behind. */
-	if (!userlist_allows(buf, &userlist_diff)) {
+	if (!userlist_allows(buf)) {
 		LOGNOTICE("Client %s %s refused: username of worker %s is not registered",
 			  client->identity, client->address, buf);
 		*err_doc = yyjson_string("Unknown username - create it in the pool panel first");
@@ -7729,26 +7706,6 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 		apply_password_diff(client, pass);
 	} else
 		client->password = strdup("");
-
-	/* PPS Mais Brasil: a username with a difficulty in the userlist pins that
-	 * difficulty (one username per difficulty band, e.g. eduardo-64k). An
-	 * explicit d= in the password still wins. Same clamps as d=: pool
-	 * mindiff/maxdiff and never below a rental floor. */
-	if (userlist_diff > 0 && !client->pinned_diff) {
-		int64_t d = userlist_diff;
-
-		if (ckpool.mindiff && d < ckpool.mindiff)
-			d = ckpool.mindiff;
-		if (client->rental_diff && d < client->diff)
-			d = client->diff;
-		if (ckpool.maxdiff && d > ckpool.maxdiff)
-			d = ckpool.maxdiff;
-		client->suggest_diff = d;
-		client->pinned_diff = true;
-		client->diff = client->old_diff = d;
-		LOGNOTICE("Client %s worker %s difficulty %"PRId64" from its username (pinned)",
-			  client->identity, client->workername, d);
-	}
 
 	/* Leaving a pin, restart the vardiff window so the first evaluation
 	 * measures shares at the current difficulty only. */
