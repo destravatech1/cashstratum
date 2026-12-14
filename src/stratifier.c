@@ -11978,6 +11978,8 @@ static void lazy_drop_client(stratum_instance_t *client, const int reason)
 /* PPS Mais Brasil: set by statsupdate once a pass that started after the
  * shutdown signal has written users/ (see stratifier_shutdown_stats). */
 static volatile bool stats_final_done;
+/* PPS Mais Brasil: the last minute of statsupdate ended at 00:00:00 UTC */
+static bool midnight_pass;
 
 static void *statsupdate(void __maybe_unused *arg)
 {
@@ -12009,6 +12011,10 @@ static void *statsupdate(void __maybe_unused *arg)
 		int i;
 
 		bool final_pass = ckpool.shutdown;
+		/* Set by the previous minute when it was cut at 00:00:00 UTC */
+		bool day_pass = midnight_pass;
+
+		midnight_pass = false;
 
 		tv_time(&now);
 		timersub(&now, &stats->start_time, &diff);
@@ -12300,6 +12306,8 @@ static void *statsupdate(void __maybe_unused *arg)
 			stats_final_done = true;
 			LOGWARNING("Final user stats written on shutdown");
 		}
+		if (day_pass)
+			LOGNOTICE("User stats written at the UTC day boundary");
 
 		ghs1 = stats->dsps1 * nonces;
 		suffix_string(ghs1, suffix1, 16, 0);
@@ -12475,6 +12483,25 @@ out_status:
 			 * run one more full pass so users/ is written before exit. */
 			if (ckpool.shutdown && !stats_final_done)
 				break;
+			/* PPS Mais Brasil: the medidor closes each UTC day from
+			 * users/. Stop the minute exactly at 00:00:00 UTC so a
+			 * pass writes users/ with the day's final counters. */
+			{
+				tv_t tnow;
+				int64_t to_midnight;
+
+				/* Milliseconds, so a 1875 ms sleep can't cross it */
+				tv_time(&tnow);
+				to_midnight = (86400 - tnow.tv_sec % 86400) * 1000LL -
+					      tnow.tv_usec / 1000;
+
+				if (to_midnight <= 1875) {
+					cksleep_ms(to_midnight);
+					cksleep_prepare_r(&stats->last_update);
+					midnight_pass = true;
+					break;
+				}
+			}
 			ts_to_tv(&diff, &stats->last_update);
 			cksleep_ms_r(&stats->last_update, 1875);
 			cksleep_prepare_r(&stats->last_update);
