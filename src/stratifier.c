@@ -552,7 +552,8 @@ struct stratifier_data {
 	ckmsgq_t *updateq;	// Generator base work updates
 	ckmsgq_t **ssends;	// Stratum sends, one single-thread queue per shard
 	int ssend_shards;	// Number of ssends queues
-	ckmsgq_t *srecvs;	// Stratum receives
+	ckmsgq_t **srecvs;	// Stratum receives, one queue per shard
+	int srecv_shards;	// Number of srecvs queues
 	ckmsgq_t *sshareq;	// Stratum share sends
 	ckmsgq_t *sauthq;	// Stratum authorisations
 	ckmsgq_t *stxnq;	// Transaction requests
@@ -1031,6 +1032,32 @@ static inline int ssend_shard(const sdata_t *sdata, const int64_t client_id)
 static inline ckmsgq_t *ssend_queue(const sdata_t *sdata, const int64_t client_id)
 {
 	return sdata->ssends[ssend_shard(sdata, client_id)];
+}
+
+/* The receive side has the same problem as the send side: with several
+ * threads draining one queue, two messages a client sends back to back (for
+ * example mining.subscribe immediately followed by mining.suggest_difficulty
+ * or mining.extranonce.subscribe in the same packet) can be processed out of
+ * order, and the second one then hits an instance that is not subscribed yet
+ * and gets the client dropped with DR_NOT_SUBSCRIBED. Shard the receive
+ * queues by client_id, each drained by exactly one thread, so every client's
+ * messages are processed in the order the connector read them. Messages
+ * without a valid client_id (node messages) all go to shard 0, keeping their
+ * relative order as well. Different clients are still processed in
+ * parallel. */
+static void srecv_add(sdata_t *sdata, smsg_t *msg)
+{
+	yyjson_mut_val *root = yyjson_mut_doc_get_root(msg->doc), *val;
+	int shard = 0;
+
+	val = root ? yyjson_mut_obj_get(root, "client_id") : NULL;
+	if (val && yyjson_mut_is_int(val)) {
+		int64_t client_id = yyjson_mut_get_sint(val);
+
+		if (client_id >= 0)
+			shard = (int)((uint64_t)client_id % (uint64_t)sdata->srecv_shards);
+	}
+	ckmsgq_add(sdata->srecvs[shard], msg);
 }
 
 /* Split a bulk list of smsg_t messages into per-shard lists, preserving the
@@ -3096,6 +3123,7 @@ static sdata_t *duplicate_sdata(const sdata_t *sdata)
 	dsdata->ssends = sdata->ssends;
 	dsdata->ssend_shards = sdata->ssend_shards;
 	dsdata->srecvs = sdata->srecvs;
+	dsdata->srecv_shards = sdata->srecv_shards;
 	dsdata->sshareq = sdata->sshareq;
 	dsdata->sauthq = sdata->sauthq;
 	dsdata->stxnq = sdata->stxnq;
@@ -5120,15 +5148,15 @@ static yyjson_mut_val *ckmsgq_stats(ckmsgq_t *ckmsgq, const int size, yyjson_mut
 	return yyjson_mut_pack_val(doc, "{si,sI,sI}", "count", objects, "memory", memsize, "generated", generated);
 }
 
-/* As ckmsgq_stats, summed over every ssends shard */
-static yyjson_mut_val *ssends_stats(const sdata_t *sdata, yyjson_mut_doc *doc)
+/* As ckmsgq_stats, summed over every shard of a sharded queue */
+static yyjson_mut_val *shards_stats(ckmsgq_t **queues, const int shards, yyjson_mut_doc *doc)
 {
 	int64_t memsize, generated = 0;
 	int i, objects = 0;
 	ckmsg_t *msg;
 
-	for (i = 0; i < sdata->ssend_shards; i++) {
-		ckmsgq_t *ssends = sdata->ssends[i];
+	for (i = 0; i < shards; i++) {
+		ckmsgq_t *ssends = queues[i];
 		int count;
 
 		mutex_lock(ssends->lock);
@@ -5219,10 +5247,10 @@ char *stratifier_stats(void *data)
 	yyjson_mut_obj_add_val(doc, root, "transactions", subval);
 	ck_runlock(&sdata->txn_lock);
 
-	subval = ssends_stats(sdata, doc);
+	subval = shards_stats(sdata->ssends, sdata->ssend_shards, doc);
 	yyjson_mut_obj_add_val(doc, root, "ssends", subval);
 	/* Don't know exactly how big the string is so just count the pointer for now */
-	subval = ckmsgq_stats(sdata->srecvs, sizeof(char *), doc);
+	subval = shards_stats(sdata->srecvs, sdata->srecv_shards, doc);
 	yyjson_mut_obj_add_val(doc, root, "srecvs", subval);
 	subval = ckmsgq_stats(sdata->stxnq, sizeof(json_params_t), doc);
 	yyjson_mut_obj_add_val(doc, root, "stxnq", subval);
@@ -5893,7 +5921,7 @@ retry:
 
 			yyjson_doc_free(sdoc);
 			msg->doc = doc;
-			ckmsgq_add(sdata->srecvs, msg);
+			srecv_add(sdata, msg);
 		}
 		goto retry;
 	}
@@ -11483,7 +11511,7 @@ void _stratifier_add_yyrecv(yyjson_mut_doc *doc, const char *file, const char *f
 	sdata = ckpool.sdata;
 	msg = ckzalloc(sizeof(smsg_t));
 	msg->doc = doc;
-	ckmsgq_add(sdata->srecvs, msg);
+	srecv_add(sdata, msg);
 }
 
 static void ssend_process(smsg_t *msg)
@@ -13091,7 +13119,15 @@ void *stratifier(void *arg)
 	}
 	sdata->sauthq = create_ckmsgq("authoriser", &sauth_process);
 	sdata->stxnq = create_ckmsgq("stxnq", &send_transactions);
-	sdata->srecvs = create_ckmsgqs("sreceiver", &srecv_process, threads);
+	/* One single-thread queue per receive shard, see srecv_add() */
+	sdata->srecv_shards = threads;
+	sdata->srecvs = ckalloc(sizeof(ckmsgq_t *) * threads);
+	for (shard = 0; shard < threads; shard++) {
+		char qname[16];
+
+		snprintf(qname, sizeof(qname), "sreceiver%x", shard);
+		sdata->srecvs[shard] = create_ckmsgq(qname, &srecv_process);
+	}
 	create_pthread(&pth_throbber, throbber, NULL);
 	read_poolstats(&tvsec_diff);
 	read_userstats(sdata, tvsec_diff);
