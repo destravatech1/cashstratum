@@ -3421,12 +3421,21 @@ static bool __subproxies_alive(proxy_t *proxy)
 /* Iterate over the current global proxy list and see if the current one is
  * the highest priority alive one. Proxies are sorted by priority so the first
  * available will be highest priority. Uses ckp sdata */
-static void check_bestproxy(sdata_t *sdata)
+/* PPS Mais Brasil: id of the global proxy last raised by a setproxy command and
+ * not yet made active (-1 = none), so the switch that follows on the next notify
+ * is logged as requested rather than automatic. proxy_lock protects it. */
+static int setproxy_pending = -1;
+
+/* why says what triggered the check; the active proxy line carries it so the
+ * log tells a requested switch (setproxy) from a failover. */
+static void check_bestproxy(sdata_t *sdata, const char *why)
 {
 	proxy_t *proxy, *tmp;
-	int changed_id = -1;
+	int changed_id = -1, old_id = -1;
 
 	mutex_lock(&sdata->proxy_lock);
+	if (sdata->proxy)
+		old_id = sdata->proxy->id;
 	if (sdata->proxy && !__subproxies_alive(sdata->proxy))
 		sdata->proxy = NULL;
 	HASH_ITER(hh, sdata->proxies, proxy, tmp) {
@@ -3440,10 +3449,17 @@ static void check_bestproxy(sdata_t *sdata)
 		}
 		break;
 	}
+	if (changed_id != -1 && changed_id == setproxy_pending) {
+		why = "requested (setproxy)";
+		setproxy_pending = -1;
+	}
 	mutex_unlock(&sdata->proxy_lock);
 
+	/* Keep the "Stratifier setting active proxy to N" prefix: readers
+	 * (the medidor) match it. */
 	if (changed_id != -1)
-		LOGNOTICE("Stratifier setting active proxy to %d", changed_id);
+		LOGNOTICE("Stratifier setting active proxy to %d (from %d, %s)",
+			  changed_id, old_id, why);
 }
 
 static proxy_t *best_proxy(sdata_t *sdata)
@@ -3461,7 +3477,7 @@ static void check_globalproxies(sdata_t *sdata, proxy_t *proxy)
 {
 	proxy_t *best;
 
-	check_bestproxy(sdata);
+	check_bestproxy(sdata, "automatic (upstream alive again or higher priority)");
 	best = best_proxy(sdata);
 	/* All globals may be dead during failover — no best to compare. */
 	if (best && proxy->parent == best->parent)
@@ -3488,7 +3504,7 @@ static void dead_proxyid(sdata_t *sdata, const int id, const int subid, const bo
 		proxy->dead = true;
 		proxy->deleted = deleted;
 		if (!replaced && proxy->global)
-			check_bestproxy(sdata);
+			check_bestproxy(sdata, "failover (active upstream died)");
 	}
 	LOGINFO("Stratifier dropping clients from proxy %d:%d", id, subid);
 	headroom = current_headroom(sdata, &proxy);
@@ -5785,8 +5801,16 @@ static void setproxy(sdata_t *sdata, const char *buf, int *sockd)
 		res = yyjson_errormsg("Failed to find proxy %d", id);
 		goto out;
 	}
-	if (priority != proxy_prio(proxy))
+	if (priority != proxy_prio(proxy)) {
+		LOGNOTICE("setproxy requested: proxy %d priority %d -> %d", id,
+			  proxy_prio(proxy), priority);
+		if (proxy->global) {
+			mutex_lock(&sdata->proxy_lock);
+			setproxy_pending = id;
+			mutex_unlock(&sdata->proxy_lock);
+		}
 		set_proxy_prio(sdata, proxy, priority);
+	}
 	res = yyjson_mut_doc_new(&ckyyalc);
 	yyjson_mut_doc_set_root(res, yyjson_proxyinfo(res, proxy));
 out:
@@ -11868,13 +11892,36 @@ static void dump_log_entries(log_entry_t **entries)
 	FILE *fp;
 
 	DL_FOREACH_SAFE(*entries, entry, tmpentry) {
+		char *tmpname;
+		bool ok = false;
+
 		DL_DELETE(*entries, entry);
-		fp = fopen(entry->fname, "we");
+		/* PPS Mais Brasil: write to a temporary file and rename it over
+		 * the old one, so a reader (the medidor) never sees a truncated
+		 * or half written file, nor does a crash mid-write leave one. */
+		{
+			/* Hidden name in the same directory: rename stays atomic
+			 * and directory readers (read_userstats, the medidor's
+			 * glob) skip it. */
+			const char *slash = strrchr(entry->fname, '/');
+			int dirlen = slash ? (int)(slash - entry->fname) + 1 : 0;
+
+			ASPRINTF(&tmpname, "%.*s.%s.tmp", dirlen, entry->fname,
+				 entry->fname + dirlen);
+		}
+		fp = fopen(tmpname, "we");
 		if (likely(fp)) {
-			fprintf(fp, "%s", entry->buf);
-			fclose(fp);
+			ok = fprintf(fp, "%s", entry->buf) >= 0;
+			ok = !fclose(fp) && ok;
+			if (ok && rename(tmpname, entry->fname)) {
+				LOGERR("Failed to rename %s in dump_log_entries", tmpname);
+				ok = false;
+			}
+			if (!ok)
+				unlink(tmpname);
 		} else
-			LOGERR("Failed to fopen %s in dump_log_entries", entry->fname);
+			LOGERR("Failed to fopen %s in dump_log_entries", tmpname);
+		free(tmpname);
 		free(entry->fname);
 		free(entry->buf);
 		free(entry);
@@ -11928,6 +11975,10 @@ static void lazy_drop_client(stratum_instance_t *client, const int reason)
 	connector_drop_client(client->id, client_drop_reason(client));
 }
 
+/* PPS Mais Brasil: set by statsupdate once a pass that started after the
+ * shutdown signal has written users/ (see stratifier_shutdown_stats). */
+static volatile bool stats_final_done;
+
 static void *statsupdate(void __maybe_unused *arg)
 {
 	sdata_t *sdata = ckpool.sdata;
@@ -11956,6 +12007,8 @@ static void *statsupdate(void __maybe_unused *arg)
 		tv_t now, diff;
 		FILE *fp;
 		int i;
+
+		bool final_pass = ckpool.shutdown;
 
 		tv_time(&now);
 		timersub(&now, &stats->start_time, &diff);
@@ -12241,6 +12294,12 @@ static void *statsupdate(void __maybe_unused *arg)
 		/* Dump log entries out of instance_lock */
 		dump_log_entries(&log_entries);
 		notice_msg_entries(&char_list);
+		/* PPS Mais Brasil: this pass began after the shutdown was
+		 * signalled, so users/ now holds every share accounted so far. */
+		if (final_pass) {
+			stats_final_done = true;
+			LOGWARNING("Final user stats written on shutdown");
+		}
 
 		ghs1 = stats->dsps1 * nonces;
 		suffix_string(ghs1, suffix1, 16, 0);
@@ -12412,6 +12471,10 @@ out_status:
 				unaccounted_diff_shares,
 				unaccounted_rejects;
 
+			/* PPS Mais Brasil: on shutdown cut the minute short and
+			 * run one more full pass so users/ is written before exit. */
+			if (ckpool.shutdown && !stats_final_done)
+				break;
 			ts_to_tv(&diff, &stats->last_update);
 			cksleep_ms_r(&stats->last_update, 1875);
 			cksleep_prepare_r(&stats->last_update);
@@ -12864,6 +12927,24 @@ out:
  * finish disconnecting from the mining IPC on its own thread-affine capnp
  * thread (it clears btc_mining_ctx when done). Safe to call unconditionally:
  * btc_mining_ctx is never set when the IPC interface is unused. */
+/* PPS Mais Brasil: called from the main thread after ckpool.shutdown is set.
+ * Without it every restart lost up to a minute of the cumulative "shares" in
+ * logs/users/<name> (written once a minute), and on startup the counter resumes
+ * from the stale file. Waits, bounded below docker's 10 s stop grace, for
+ * statsupdate to finish one more pass. */
+void stratifier_shutdown_stats(void)
+{
+	int waited = 0;
+
+	/* Same condition as the statsupdate thread being started */
+	if (!ckpool.sdata || (ckpool.passthrough && !ckpool.node))
+		return;
+	while (!stats_final_done && waited++ < 100)
+		cksleep_ms(50);
+	if (!stats_final_done)
+		LOGWARNING("Final user stats not written within 5s of shutdown");
+}
+
 void stratifier_shutdown_ipc(void)
 {
 	int waited = 0;

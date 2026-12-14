@@ -2738,6 +2738,7 @@ int main(int argc, char **argv)
 	 * process exits and the socket is closed from under any in-flight
 	 * request. */
 	ckpool.shutdown = true;
+	stratifier_shutdown_stats();
 	stratifier_shutdown_ipc();
 #ifdef HAVE_SV2
 	sv2_jdc_stop();
