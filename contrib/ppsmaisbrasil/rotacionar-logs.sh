@@ -10,7 +10,7 @@
 #   APAGAR_LOG_DIAS.
 # sharelog: as pastas <workinfoid> cujo arquivo mais novo tem mais de
 #   SHARELOG_DIAS dias vão para um .tar.gz em ARQUIVO (auditoria do pagamento)
-#   e só então saem de LOGS. O medidor lê só as últimas 6 h e esquece cursores
+#   e só então saem de LOGS (regras na seção 2). O medidor lê só as últimas 6 h e esquece cursores
 #   com mais de 2 dias, então pastas de 7 dias já foram lidas.
 # Nunca toca em users/ nem em pool/.
 #
@@ -26,7 +26,7 @@ SECO=${SECO:-0}
 
 faz() { if [ "$SECO" = 1 ]; then echo "SECO: $*"; else "$@"; fi; }
 agora=$(date -u +%Y%m%d-%H%M%S)
-mkdir -p "$ARQUIVO"
+[ "$SECO" = 1 ] || mkdir -p "$ARQUIVO"   # SECO=1 não cria nada
 
 # 1) ckproxy.log
 L="$LOGS/ckproxy.log"
@@ -40,16 +40,27 @@ find "$LOGS" -maxdepth 1 -name 'ckproxy.log.*' ! -name '*.gz' -mtime +"$MANTER_L
 find "$LOGS" -maxdepth 1 -name 'ckproxy.log.*.gz' -mtime +"$APAGAR_LOG_DIAS" \
 	-exec sh -c 'for f; do if [ "$0" = 1 ]; then echo "SECO: rm $f"; else rm -f "$f"; fi; done' "$SECO" {} +
 
-# 2) sharelog: pastas de workinfo (nome hexadecimal) sem escrita há SHARELOG_DIAS
+# 2) sharelog: pastas de altura de bloco (nome = altura em hex, 8 dígitos).
+# O proxy cria uma pasta a cada bloco novo de CADA upstream (os 3 compradores),
+# e só a do comprador que recebe máquinas ganha arquivos: pastas vazias são
+# normais. Como as alturas de cadeias diferentes se misturam, a pasta em uso
+# pode não ser a de nome mais alto. Por isso uma pasta só sai quando TUDO vale:
+#   - a própria pasta (cuja data muda a cada arquivo criado nela) está sem
+#     mudança há mais de SHARELOG_DIAS dias;
+#   - nenhum arquivo dentro dela foi escrito nesse prazo;
+#   - não está entre as PROTEGE pastas de nome mais alto nem entre as
+#     PROTEGE mudadas por último.
+PROTEGE=${PROTEGE:-20}
+protegidas=$( { ls -1 "$LOGS" | grep -E '^[0-9a-f]{8}$' | sort | tail -n "$PROTEGE"
+		ls -1td "$LOGS"/*/ | sed 's#/$##; s#.*/##' | grep -E '^[0-9a-f]{8}$' | head -n "$PROTEGE"; } | sort -u)
 velhas=""
 for d in "$LOGS"/*/; do
 	d=${d%/}; n=$(basename "$d")
-	case "$n" in users|pool) continue ;; esac
-	echo "$n" | grep -Eq '^[0-9a-f]{8}$' || continue
-	# qualquer arquivo mais novo que o limite mantém a pasta
-	if [ -z "$(find "$d" -type f -mtime -"$SHARELOG_DIAS" -print -quit)" ]; then
-		velhas="$velhas $n"
-	fi
+	echo "$n" | grep -Eq '^[0-9a-f]{8}$' || continue   # users/, pool/ e outras: nunca
+	echo "$protegidas" | grep -qx "$n" && continue
+	[ -n "$(find "$d" -maxdepth 0 -mtime -"$SHARELOG_DIAS" -print)" ] && continue
+	[ -n "$(find "$d" -type f -mtime -"$SHARELOG_DIAS" -print -quit)" ] && continue
+	velhas="$velhas $n"
 done
 if [ -n "$velhas" ]; then
 	T="$ARQUIVO/sharelog-$agora.tar.gz"
