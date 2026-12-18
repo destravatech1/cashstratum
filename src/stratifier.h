@@ -85,6 +85,9 @@ struct genwork {
 
 	ckpool_t *ckp;
 	bool proxy; /* This workbase is proxied work */
+	/* PPS Mais Brasil: its upstream subscribed again since, so its jobs are
+	 * no longer valid there and shares on it are rejected as stale */
+	bool resubscribed;
 
 	bool ipc; /* This workbase came from the mining IPC interface */
 	void *tmpl; /* mining_block_template* handle used to submit an IPC block */
@@ -104,6 +107,29 @@ void parse_upstream_block(yyjson_mut_doc *doc, yyjson_mut_val *val);
 void parse_upstream_reqtxns(yyjson_mut_val *val);
 char *stratifier_stats(void *data);
 void stratifier_shutdown_stats(void);
+
+/* PPS Mais Brasil (contract C5): one locally accepted share whose upstream
+ * verdict is still to be written. The stratifier hands these fields to the
+ * generator inside the share it forwards (keys "vhash", "vuser", "vworker",
+ * "vdiff", "vcdate" and "vlog"); the generator gives every one of them
+ * exactly one stratifier_upstream_verdict() call: the upstream's answer, a
+ * drop before sending, or a timeout. */
+typedef struct upstream_share {
+	char hash[68];		/* Same 64 hex as the share line */
+	char createdate[64];	/* createdate of the share line, "sec,nsec" */
+	char *username;
+	char *workername;
+	char *logfile;		/* The sharelog the share line went to */
+	int proxyid;
+	int subproxyid;
+	double diff;		/* Credited diff: min(client diff, upstream diff) */
+	bool forwarded;		/* false: below the upstream diff, never sent */
+} upstream_share_t;
+
+/* Seconds without an upstream answer before a share's verdict is "timeout" */
+#define UPSTREAM_VERDICT_TIMEOUT 120
+
+void stratifier_upstream_verdict(const upstream_share_t *us, const bool result, const char *uerror);
 void stratifier_shutdown_ipc(void);
 void _stratifier_add_yyrecv(yyjson_mut_doc *doc, const char *file, const char *func, const int line);
 #define stratifier_add_yyrecv(val) _stratifier_add_yyrecv(doc, __FILE__, __func__, __LINE__)

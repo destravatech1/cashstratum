@@ -185,6 +185,14 @@ struct ckpool_instance {
 	/* Maximum bytes queued but unsent to one client before dropping it, 0
 	 * to use the per client derived default */
 	int64_t maxsendqueue;
+	/* PPS Mais Brasil: maximum concurrent stratum clients from one source
+	 * address, 0 to disable (the default). Only safe when the proxy sees the
+	 * miners' real addresses, not a NAT or a userland port forwarder. */
+	int maxclientsperip;
+	/* PPS Mais Brasil: maximum messages one client may have waiting in the
+	 * stratifier receive queues before it is dropped. 1000 when absent from
+	 * the config, 0 for no limit. */
+	int maxrecvqueue;
 	/* Maximum distinct users to create from authorisations, 0 to disable */
 	int maxusers;
 	/* Maximum concurrent subclient instances one passthrough, node or

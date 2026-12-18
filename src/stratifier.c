@@ -37,6 +37,7 @@
 #include "coinbase_scriptsig.h"
 #include "sha2.h"
 #include "stratifier.h"
+#include "logmask.h"
 #include "stratifier_stats.h"
 #include "uthash.h"
 #include "utlist.h"
@@ -56,6 +57,11 @@ static const char *workpadding = "0000008000000000000000000000000000000000000000
  * Negative so it can never be confused with a real difficulty, which
  * diff_from_target() always returns as a positive value. */
 #define SUBMISSION_NO_COINBASE (-1.0)
+
+/* PPS Mais Brasil: how far ahead of its job a share's ntime may be rolled in
+ * proxy mode. Upstream pools take about this much; the solo 7000 s window
+ * would credit shares the upstream rejects. */
+#define PROXY_NTIME_WINDOW 600
 
 static const char *scriptsig_header = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff";
 static uchar scriptsig_header_bin[41];
@@ -133,6 +139,7 @@ static void discard_json_params(json_params_t *jp);
 struct smsg {
 	yyjson_mut_doc *doc;
 	int64_t client_id;
+	int64_t qid; /* PPS Mais Brasil: client counted in srecv_pending, or -1 */
 };
 
 typedef struct smsg smsg_t;
@@ -214,6 +221,11 @@ struct user_instance {
 	int64_t shares;
 	int64_t round_shares; /* Accumulated diff this round; zeroed for the finder on a block solve
 				 (or every user on an operator reset), drives per-user luck */
+	/* PPS Mais Brasil (C6): diff of this user's locally accepted shares by
+	 * upstream verdict, in the units of shares. Updated atomically from the
+	 * generator threads. */
+	int64_t ushares; /* Accepted upstream */
+	int64_t urejected; /* Rejected upstream, dropped or timed out */
 
 	int64_t uadiff; /* Shares not yet accounted for in hashmeter */
 
@@ -246,6 +258,8 @@ struct worker_instance {
 	worker_instance_t *prev;
 
 	int64_t shares;
+	int64_t ushares; /* PPS Mais Brasil (C6), as in user_instance */
+	int64_t urejected;
 
 	int64_t uadiff; /* Shares not yet accounted for in hashmeter */
 
@@ -394,6 +408,14 @@ struct stratum_instance {
 			   * parse_authorise(); the pool accepts one authorize per
 			   * connection, so it lasts for the life of the connection */
 	bool pinned_suggest_logged; /* Ignored suggest_difficulty already logged */
+	/* PPS Mais Brasil: version rolling. vr_req is the mask the miner asked
+	 * for in mining.configure (all bits when it named none); vr_configured
+	 * once it negotiated version rolling at all. */
+	uint32_t vr_req;
+	uint32_t vr_offered; /* The mask it was last told it may roll */
+	bool vr_configured;
+	bool ip_counted; /* Counted in ip_counts (maxclientsperip) */
+	int ip_count; /* Instances from its address when it was added */
 
 	/* Subclient accounting, used only on a passthrough, node or trusted
 	 * parent. Every id such a parent relays is chosen by the remote end
@@ -458,6 +480,11 @@ struct proxy_base {
 	sdata_t *sdata; /* Unique stratifer data for each subproxy */
 	bool dead;
 	bool deleted;
+	/* PPS Mais Brasil: the version rolling mask the upstream granted (0 for
+	 * none), and whether diff came from the upstream since the last
+	 * subscribe rather than the startdiff placeholder. */
+	uint32_t vr_mask;
+	bool diff_known;
 };
 
 typedef struct session session_t;
@@ -1045,17 +1072,102 @@ static inline ckmsgq_t *ssend_queue(const sdata_t *sdata, const int64_t client_i
  * without a valid client_id (node messages) all go to shard 0, keeping their
  * relative order as well. Different clients are still processed in
  * parallel. */
+/* PPS Mais Brasil (I-25): messages each client has waiting in its receive
+ * shard. A client sending faster than its shard drains (a flood, or one that
+ * keeps writing while its shard is stuck behind it) is dropped once it has
+ * maxrecvqueue messages waiting, instead of growing the queue without bound
+ * and delaying every other client on the shard. One table per shard, under
+ * that shard's lock. */
+typedef struct recvq_count {
+	UT_hash_handle hh;
+	int64_t id;
+	int pending;
+	bool over;
+} recvq_count_t;
+
+static recvq_count_t **srecv_pending;
+static mutex_t *srecv_pending_locks;
+
+static void connector_drop_client(const int64_t id, const int reason);
+
+static void srecv_pending_init(const int shards)
+{
+	int i;
+
+	srecv_pending = ckzalloc(sizeof(recvq_count_t *) * shards);
+	srecv_pending_locks = ckalloc(sizeof(mutex_t) * shards);
+	for (i = 0; i < shards; i++)
+		mutex_init(&srecv_pending_locks[i]);
+}
+
+/* Count msg against client_id. False when the client is over its limit and
+ * the message must be discarded. */
+static bool srecv_pending_add(const int shard, const int64_t client_id, bool *first_over)
+{
+	recvq_count_t *rc;
+	bool ret = true;
+
+	*first_over = false;
+	mutex_lock(&srecv_pending_locks[shard]);
+	HASH_FIND_I64(srecv_pending[shard], &client_id, rc);
+	if (!rc) {
+		rc = ckzalloc(sizeof(recvq_count_t));
+		rc->id = client_id;
+		HASH_ADD_I64(srecv_pending[shard], id, rc);
+	}
+	if (rc->pending >= ckpool.maxrecvqueue) {
+		ret = false;
+		if (!rc->over)
+			*first_over = rc->over = true;
+	} else
+		rc->pending++;
+	mutex_unlock(&srecv_pending_locks[shard]);
+	return ret;
+}
+
+static void srecv_pending_done(sdata_t *sdata, const int64_t client_id)
+{
+	int shard = (int)((uint64_t)client_id % (uint64_t)sdata->srecv_shards);
+	recvq_count_t *rc;
+
+	mutex_lock(&srecv_pending_locks[shard]);
+	HASH_FIND_I64(srecv_pending[shard], &client_id, rc);
+	if (rc && --rc->pending <= 0) {
+		HASH_DEL(srecv_pending[shard], rc);
+		free(rc);
+	}
+	mutex_unlock(&srecv_pending_locks[shard]);
+}
+
 static void srecv_add(sdata_t *sdata, smsg_t *msg)
 {
 	yyjson_mut_val *root = yyjson_mut_doc_get_root(msg->doc), *val;
 	int shard = 0;
 
+	msg->qid = -1;
 	val = root ? yyjson_mut_obj_get(root, "client_id") : NULL;
 	if (val && yyjson_mut_is_int(val)) {
 		int64_t client_id = yyjson_mut_get_sint(val);
 
-		if (client_id >= 0)
+		if (client_id >= 0) {
 			shard = (int)((uint64_t)client_id % (uint64_t)sdata->srecv_shards);
+			if (ckpool.maxrecvqueue > 0 && srecv_pending) {
+				bool first_over;
+
+				if (!srecv_pending_add(shard, client_id, &first_over)) {
+					if (first_over) {
+						LOGNOTICE("Client %"PRId64" has %d messages waiting, dropping it",
+							  client_id, ckpool.maxrecvqueue);
+						connector_drop_client(client_id, DR_RECVQ_LIMIT);
+					}
+					if (msg->doc)
+						yyjson_mut_doc_free(msg->doc);
+					free(msg);
+					return;
+				}
+				msg->qid = client_id;
+			}
+		}
 	}
 	ckmsgq_add(sdata->srecvs[shard], msg);
 }
@@ -2993,6 +3105,41 @@ static void __disconnect_session(sdata_t *sdata, const stratum_instance_t *clien
 
 static void __dec_subclients(sdata_t *sdata, const stratum_instance_t *client);
 
+/* PPS Mais Brasil (I-25): live client instances per source address, for
+ * maxclientsperip. Protected by the ckpool sdata instance_lock, under which
+ * instances are added and deleted. */
+typedef struct ip_count {
+	UT_hash_handle hh;
+	char address[INET6_ADDRSTRLEN];
+	int count;
+} ip_count_t;
+
+static ip_count_t *ip_counts;
+
+static int __ip_count_add(const char *address)
+{
+	ip_count_t *ic;
+
+	HASH_FIND_STR(ip_counts, address, ic);
+	if (!ic) {
+		ic = ckzalloc(sizeof(ip_count_t));
+		snprintf(ic->address, sizeof(ic->address), "%s", address);
+		HASH_ADD_STR(ip_counts, address, ic);
+	}
+	return ++ic->count;
+}
+
+static void __ip_count_del(const char *address)
+{
+	ip_count_t *ic;
+
+	HASH_FIND_STR(ip_counts, address, ic);
+	if (ic && --ic->count <= 0) {
+		HASH_DEL(ip_counts, ic);
+		free(ic);
+	}
+}
+
 /* Removes a client instance we know is on the stratum_instances list and from
  * the user client list if it's been placed on it */
 static void __del_client(sdata_t *sdata, stratum_instance_t *client)
@@ -3001,6 +3148,10 @@ static void __del_client(sdata_t *sdata, stratum_instance_t *client)
 
 	__dec_subclients(sdata, client);
 	HASH_DEL(sdata->stratum_instances, client);
+	if (client->ip_counted) {
+		client->ip_counted = false;
+		__ip_count_del(client->address);
+	}
 	if (user) {
 		DL_DELETE2(user->clients, client, user_prev, user_next );
 		__dec_worker(sdata, user, client->worker_instance);
@@ -3580,7 +3731,13 @@ static void update_subscribe(const char *cmd)
 		return;
 	}
 	buf = cmd + 10;
-	LOGDEBUG("Update subscribe: %s", buf);
+	if (ckpool.loglevel >= LOG_DEBUG) {
+		/* Carries the upstream password */
+		char *masked = mask_json_secrets(buf);
+
+		LOGDEBUG("Update subscribe: %s", masked ? masked : "");
+		free(masked);
+	}
 	doc = yyjson_read(buf, strlen(buf), 0);
 	if (unlikely(!doc)) {
 		LOGWARNING("Failed to json decode subscribe response in update_subscribe %s", buf);
@@ -3623,6 +3780,16 @@ static void update_subscribe(const char *cmd)
 	proxy->userid = userid;
 	proxy->subscribed = true;
 	proxy->diff = ckpool.startdiff;
+	/* PPS Mais Brasil: startdiff is only a placeholder until the upstream
+	 * sends its diff again; the rental floor must not act on it. */
+	proxy->diff_known = false;
+	{
+		uint32_t vrmask = 0;
+
+		/* Absent (an old generator) means none: fail closed */
+		yyjson_obj_get_uint32(&vrmask, val, "vrmask");
+		proxy->vr_mask = vrmask & ckpool.version_mask;
+	}
 	memset(proxy->baseurl, 0, 128);
 	memset(proxy->url, 0, 128);
 	memset(proxy->auth, 0, 128);
@@ -3635,6 +3802,26 @@ static void update_subscribe(const char *cmd)
 	dsdata = proxy->sdata;
 
 	ck_wlock(&dsdata->workbase_lock);
+	if (old) {
+		workbase_t *wb, *tmpwb;
+		int stale = 0;
+
+		/* PPS Mais Brasil: a new subscription on an existing proxy id
+		 * means a new upstream session (new extranonce1, new job ids).
+		 * Every job of the old session is invalid there from now on,
+		 * so shares on them are rejected here as stale instead of being
+		 * credited and forwarded for as long as the old workbases would
+		 * otherwise live. */
+		HASH_ITER(hh, dsdata->workbases, wb, tmpwb) {
+			if (!wb->resubscribed) {
+				wb->resubscribed = true;
+				stale++;
+			}
+		}
+		if (stale)
+			LOGNOTICE("Proxy %d:%d subscribed again: %d old workbase(s) invalidated",
+				  id, subid, stale);
+	}
 	/* Length is checked by generator */
 	strcpy(proxy->enonce1, yyjson_get_str(yyjson_obj_get(val, "enonce1")));
 	proxy->enonce1constlen = strlen(proxy->enonce1) / 2;
@@ -3939,6 +4126,7 @@ static void update_diff(const char *cmd)
 	sdata_t *sdata = ckpool.sdata, *dsdata;
 	stratum_instance_t *client, *tmp;
 	double old_diff, diff;
+	int64_t next_blockid;
 	int id = 0, subid = 0;
 	const char *buf;
 	yyjson_val *val;
@@ -3985,6 +4173,8 @@ static void update_diff(const char *cmd)
 	ck_wlock(&dsdata->workbase_lock);
 	old_diff = proxy->diff;
 	dsdata->current_workbase->diff = proxy->diff = diff;
+	proxy->diff_known = true;
+	next_blockid = dsdata->workbase_id + 1;
 	ck_wunlock(&dsdata->workbase_lock);
 
 	if (old_diff < diff)
@@ -4000,14 +4190,83 @@ static void update_diff(const char *cmd)
 			continue;
 		if (client->diff > diff) {
 			/* PPS Mais Brasil: rentals are never lowered below their
-			 * floor; add_submit drops them on their next share. */
+			 * floor; add_submit drops them on their next share, and
+			 * until then parse_submit credits them at most the
+			 * upstream diff (I-13). */
 			if (client->rental_diff && client->base_suggest_diff > diff)
 				continue;
+			/* Hand over at the next job like a vardiff change, so
+			 * shares on the jobs before it are credited at the lower
+			 * of the two (parse_submit) */
+			client->old_diff = client->diff;
+			client->diff_change_job_id = next_blockid;
 			client->diff = diff;
 			stratum_send_diff(sdata, client);
 		}
 	}
 	ck_runlock(&sdata->instance_lock);
+}
+
+static void stratum_send_version_mask(sdata_t *sdata, const stratum_instance_t *client,
+				      const uint32_t mask);
+
+/* PPS Mais Brasil: the version rolling mask a proxy-mode client may use, the
+ * pool's own mask narrowed to what its bound upstream granted. Fail closed:
+ * no bound upstream, or one that granted nothing, means no version rolling. */
+static uint32_t client_vr_mask(const stratum_instance_t *client)
+{
+	uint32_t mask = ckpool.version_mask;
+
+	if (ckpool.proxy)
+		mask &= client->proxy ? client->proxy->vr_mask : 0;
+	return mask;
+}
+
+/* PPS Mais Brasil: an upstream sent mining.set_version_mask. Tell every miner
+ * bound to it that negotiated version rolling. */
+static void update_vrmask(const char *cmd)
+{
+	sdata_t *sdata = ckpool.sdata;
+	stratum_instance_t *client, *tmp;
+	int id = 0, subid = 0, sent = 0;
+	uint32_t vrmask = 0;
+	yyjson_doc *doc;
+	yyjson_val *val;
+	proxy_t *proxy;
+
+	if (unlikely(strlen(cmd) < 8))
+		return;
+	doc = yyjson_read(cmd + 7, strlen(cmd + 7), 0); /* "vrmask=" */
+	if (unlikely(!doc)) {
+		LOGWARNING("Failed to json decode in update_vrmask");
+		return;
+	}
+	val = yyjson_doc_get_root(doc);
+	yyjson_obj_get_int(&id, val, "proxy");
+	yyjson_obj_get_int(&subid, val, "subproxy");
+	yyjson_obj_get_uint32(&vrmask, val, "vrmask");
+	yyjson_doc_free(doc);
+
+	proxy = existing_subproxy(sdata, id, subid);
+	if (!proxy) {
+		LOGINFO("No existing subproxy %d:%d to update version mask", id, subid);
+		return;
+	}
+	proxy->vr_mask = vrmask & ckpool.version_mask;
+
+	ck_rlock(&sdata->instance_lock);
+	HASH_ITER(hh, sdata->stratum_instances, client, tmp) {
+		if (client->proxyid != id || client->subproxyid != subid)
+			continue;
+		if (!client->vr_configured || client->dropped)
+			continue;
+		client->vr_offered = client->vr_req & client_vr_mask(client);
+		stratum_send_version_mask(sdata, client, client->vr_offered);
+		sent++;
+	}
+	ck_runlock(&sdata->instance_lock);
+	LOGNOTICE("Proxy %d:%d version mask now %08x, sent to %d client(s)", id, subid,
+		  proxy->vr_mask, sent);
 }
 
 #if 0
@@ -4401,6 +4660,11 @@ static stratum_instance_t *__stratum_add_instance(int64_t id, const char *addres
 		return old_client;
 	}
 	HASH_ADD_I64(sdata->stratum_instances, id, client);
+	/* A connection of its own, not a subclient relayed by a parent */
+	if (!pass_id) {
+		client->ip_count = __ip_count_add(client->address);
+		client->ip_counted = true;
+	}
 	return client;
 }
 
@@ -6020,7 +6284,13 @@ retry:
 		goto retry;
 	}
 
-	LOGDEBUG("Stratifier received request: %s", buf);
+	if (ckpool.loglevel >= LOG_DEBUG) {
+		/* subscribe= carries the upstream password */
+		char *masked = mask_json_secrets(buf);
+
+		LOGDEBUG("Stratifier received request: %s", masked ? masked : "");
+		free(masked);
+	}
 	if (cmdmatch(buf, "update")) {
 		update_base(sdata, GEN_PRIORITY);
 	} else if (cmdmatch(buf, "subscribe")) {
@@ -6031,6 +6301,8 @@ retry:
 		update_notify(buf);
 	} else if (cmdmatch(buf, "diff")) {
 		update_diff(buf);
+	} else if (cmdmatch(buf, "vrmask")) {
+		update_vrmask(buf);
 	} else if (cmdmatch(buf, "dropclient")) {
 		int drop_reason = DR_OTHER, drop_errno = 0;
 		int64_t client_id;
@@ -7025,6 +7297,8 @@ static void read_userstats(sdata_t *sdata, int tvsec_diff)
 		yyjson_obj_get_int(&lastshare, val, "lastshare");
 		user->last_share.tv_sec = lastshare;
 		yyjson_obj_get_int64(&user->shares, val, "shares");
+		yyjson_obj_get_int64(&user->ushares, val, "ushares");
+		yyjson_obj_get_int64(&user->urejected, val, "urejected");
 		yyjson_obj_get_int64(&user->round_shares, val, "roundshares");
 		yyjson_obj_get_double(&user->best_diff, val, "bestshare");
 		yyjson_obj_get_int64(&user->best_ever, val, "bestever");
@@ -7070,6 +7344,8 @@ static void read_userstats(sdata_t *sdata, int tvsec_diff)
 			if (worker->best_diff > worker->best_ever)
 				worker->best_ever = worker->best_diff;
 			yyjson_obj_get_int64(&worker->shares, arr_val, "shares");
+			yyjson_obj_get_int64(&worker->ushares, arr_val, "ushares");
+			yyjson_obj_get_int64(&worker->urejected, arr_val, "urejected");
 			read_reject_stats(&worker->rstats, arr_val, &now);
 			read_disconnect_stats(worker, arr_val);
 			LOGINFO("Successfully read worker %s stats %f %f %f %f %f %ld", worker->workername,
@@ -7605,16 +7881,43 @@ static void apply_password_diff(stratum_instance_t *client, const char *pass)
  * Fail closed: with "userlist" configured and the file missing or unreadable,
  * every new authorisation is refused, since paying for work from usernames the
  * pool cannot attribute is exactly what this guards against. Clients already
- * authorised are not affected. */
+ * authorised are not affected by a missing file.
+ *
+ * Revocation: a username removed from a loaded, non-empty list loses its
+ * live sessions at the next statsupdate pass (about a minute), once the file
+ * has not changed for USERLIST_SETTLE seconds, so a list caught half written
+ * cannot drop everyone. A change is noticed by mtime to the nanosecond, size
+ * or inode, so two writes within one second are not missed. */
 #define USERLIST_RECHECK 10
 #define USERLIST_MAXNAME 128
+#define USERLIST_SETTLE 5
 
 static pthread_mutex_t userlist_lock = PTHREAD_MUTEX_INITIALIZER;
 static char **userlist_names;
 static int userlist_count;
 static bool userlist_loaded;
-static time_t userlist_mtime;
+static struct timespec userlist_mtim;
+static off_t userlist_size;
+static ino_t userlist_ino;
+static struct timespec userlist_loaded_at;
 static time_t userlist_checked;
+
+/* Has the file changed since it was loaded? File timestamps only move once
+ * per kernel tick, so a rewrite of the same size right after the one we read
+ * can keep the same mtime to the nanosecond: until a load happened a full
+ * second after the file's mtime, read it again. */
+static bool userlist_changed(const struct stat *st)
+{
+	struct timespec since = userlist_loaded_at;
+
+	since.tv_sec -= 1;
+	if (since.tv_sec < userlist_mtim.tv_sec ||
+	    (since.tv_sec == userlist_mtim.tv_sec && since.tv_nsec < userlist_mtim.tv_nsec))
+		return true;
+	return st->st_mtim.tv_sec != userlist_mtim.tv_sec ||
+	       st->st_mtim.tv_nsec != userlist_mtim.tv_nsec ||
+	       st->st_size != userlist_size || st->st_ino != userlist_ino;
+}
 
 static int userlist_cmp(const void *a, const void *b)
 {
@@ -7668,44 +7971,123 @@ static void userlist_reload(const struct stat *st)
 	free(userlist_names);
 	userlist_names = names;
 	userlist_count = count;
-	userlist_mtime = st->st_mtime;
+	userlist_mtim = st->st_mtim;
+	userlist_size = st->st_size;
+	userlist_ino = st->st_ino;
+	clock_gettime(CLOCK_REALTIME, &userlist_loaded_at);
 	userlist_loaded = true;
 	LOGNOTICE("Username allowlist loaded: %d username(s)", count);
+}
+
+/* Reload the list if it changed, at most every USERLIST_RECHECK seconds
+ * unless forced. Must be called with userlist_lock held. */
+static void __userlist_check(const bool force)
+{
+	struct stat st;
+	time_t now;
+
+	now = time(NULL);
+	if (!force && userlist_loaded && now - userlist_checked < USERLIST_RECHECK)
+		return;
+	userlist_checked = now;
+	if (stat(ckpool.userlist, &st)) {
+		if (userlist_loaded)
+			LOGWARNING("Username allowlist %s missing: refusing new authorisations", ckpool.userlist);
+		userlist_loaded = false;
+	} else if (!userlist_loaded || userlist_changed(&st))
+		userlist_reload(&st);
+}
+
+/* The username of a worker name, lowercased, in base. False if it has none */
+static bool userlist_base(const char *workername, char *base)
+{
+	size_t n = strcspn(workername, ".");
+
+	if (!n || n > USERLIST_MAXNAME)
+		return false;
+	memcpy(base, workername, n);
+	base[n] = '\0';
+	userlist_lower(base);
+	return true;
 }
 
 /* True when the worker name's username is allowed (always true without a userlist). */
 static bool userlist_allows(const char *workername)
 {
 	char base[USERLIST_MAXNAME + 1], *key = base;
-	struct stat st;
-	time_t now;
 	bool ret;
-	size_t n;
 
 	if (!ckpool.userlist)
 		return true;
-	n = strcspn(workername, ".");
-	if (!n || n > USERLIST_MAXNAME)
+	if (!userlist_base(workername, base))
 		return false;
-	memcpy(base, workername, n);
-	base[n] = '\0';
-	userlist_lower(base);
 
 	pthread_mutex_lock(&userlist_lock);
-	now = time(NULL);
-	if (!userlist_loaded || now - userlist_checked >= USERLIST_RECHECK) {
-		userlist_checked = now;
-		if (stat(ckpool.userlist, &st)) {
-			if (userlist_loaded)
-				LOGWARNING("Username allowlist %s missing: refusing new authorisations", ckpool.userlist);
-			userlist_loaded = false;
-		} else if (!userlist_loaded || st.st_mtime != userlist_mtime)
-			userlist_reload(&st);
-	}
+	__userlist_check(false);
 	ret = userlist_loaded && userlist_count &&
 	      bsearch(&key, userlist_names, userlist_count, sizeof(char *), userlist_cmp);
 	pthread_mutex_unlock(&userlist_lock);
 	return ret;
+}
+
+/* PPS Mais Brasil (I-25): whether live sessions may be checked against the
+ * list now. Rechecks the file first. Only with a loaded, non-empty list that
+ * has been unchanged for USERLIST_SETTLE seconds. */
+static bool userlist_revocation_ready(void)
+{
+	struct timespec now;
+	bool ret;
+
+	if (!ckpool.userlist)
+		return false;
+	clock_gettime(CLOCK_REALTIME, &now);
+	pthread_mutex_lock(&userlist_lock);
+	__userlist_check(true);
+	ret = userlist_loaded && userlist_count &&
+	      now.tv_sec - userlist_mtim.tv_sec >= USERLIST_SETTLE;
+	pthread_mutex_unlock(&userlist_lock);
+	return ret;
+}
+
+/* PPS Mais Brasil (I-25): whether a live session's username is still listed.
+ * Never reloads, and true whenever the list is not usable, so only an actual
+ * removal from a loaded list revokes. */
+static bool userlist_still_allows(const char *workername)
+{
+	char base[USERLIST_MAXNAME + 1], *key = base;
+	bool ret = true;
+
+	if (!ckpool.userlist || !workername || !userlist_base(workername, base))
+		return true;
+	pthread_mutex_lock(&userlist_lock);
+	if (userlist_loaded && userlist_count)
+		ret = bsearch(&key, userlist_names, userlist_count, sizeof(char *), userlist_cmp) != NULL;
+	pthread_mutex_unlock(&userlist_lock);
+	return ret;
+}
+
+/* PPS Mais Brasil (I-13): never above the upstream diff, at authorisation
+ * and on a suggest_difficulty, as update_diff keeps it on every upstream
+ * change; a d= pin, the highdiff floor, a worker pattern or a suggestion would
+ * otherwise hold until the next upstream diff. A rental keeps its floor
+ * (parse_submit credits it at most the upstream diff and add_submit drops
+ * it). Nothing to do before the upstream sent a diff. Leaves old_diff and
+ * the job-id handover to the caller. True when it lowered the diff. */
+static bool clamp_to_upstream_diff(stratum_instance_t *client)
+{
+	int64_t updiff;
+
+	if (!ckpool.proxy || !client->proxy || !client->proxy->diff_known || client->rental_diff)
+		return false;
+	updiff = client->proxy->diff;
+	if (updiff < 1)
+		updiff = 1;
+	if (client->diff <= updiff)
+		return false;
+	LOGINFO("Client %s diff %"PRId64" above upstream diff %"PRId64", using the upstream diff",
+		client->identity, client->diff, updiff);
+	client->diff = updiff;
+	return true;
 }
 
 static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_val,
@@ -7814,6 +8196,9 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 		client->diff = client->old_diff = ckpool.startdiff;
 		LOGINFO("Client %s using default startdiff %"PRId64, client->identity, client->diff);
 	}
+
+	if (clamp_to_upstream_diff(client))
+		client->old_diff = client->diff;
 
 	if (user->failed_authtime) {
 		time_t now_t = time(NULL);
@@ -7934,6 +8319,22 @@ static void stratum_send_diff(sdata_t *sdata, const stratum_instance_t *client)
 	doc = yyjson_mut_pack("{s[I]snss}", "params", client->diff, "id", "method",
 			      "mining.set_difficulty");
 	stratum_add_yysend(sdata, doc, client->id, SM_DIFF);
+}
+
+/* PPS Mais Brasil: BIP310 mining.set_version_mask, the bits the miner may
+ * roll from its next job on */
+static void stratum_send_version_mask(sdata_t *sdata, const stratum_instance_t *client,
+				      const uint32_t mask)
+{
+	yyjson_mut_doc *doc;
+	char hex[12];
+
+	if (client->sv2)
+		return;
+	snprintf(hex, sizeof(hex), "%08x", mask);
+	doc = yyjson_mut_pack("{s[s]snss}", "params", hex, "id", "method",
+			      "mining.set_version_mask");
+	stratum_add_yysend(sdata, doc, client->id, SM_CONFIGURE);
 }
 
 /* Needs to be entered with client holding a ref count. */
@@ -8085,7 +8486,12 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 	 * Never take a rental below its floor in proxy mode: drop it instead, so
 	 * the rental fails over and stops being billed for work the upstream
 	 * will not pay for. */
+	/* Only on a diff the upstream actually sent: right after a (re)subscribe
+	 * the proxy diff is the startdiff placeholder until set_difficulty
+	 * arrives, and dropping on it would churn every rental (P-08). Until
+	 * the drop parse_submit credits at most the upstream diff (I-13). */
 	if (ckpool.proxy && client->rental_diff && client->base_suggest_diff &&
+	    client->proxy && client->proxy->diff_known &&
 	    network_diff < (double)client->base_suggest_diff) {
 		LOGWARNING("Dropping rental client %s: upstream diff %.0f below rental floor %"PRId64,
 			   client->identity, network_diff, client->base_suggest_diff);
@@ -9541,7 +9947,8 @@ static void update_client(const stratum_instance_t *client, const int64_t client
 /* Submit a share in proxy mode to the parent pool. workbase_lock is held.
  * Needs to be entered with client holding a ref count. */
 static void submit_share(stratum_instance_t *client, const int64_t jobid, const char *nonce2,
-			 const char *ntime, const char *nonce, const uint32_t version_mask)
+			 const char *ntime, const char *nonce, const uint32_t version_mask,
+			 const upstream_share_t *us)
 {
 	yyjson_mut_doc *doc;
 	/* en1var (≤8 B) + en2 (≤8 B for SV1) → ≤32 hex chars; room for NUL. */
@@ -9556,7 +9963,108 @@ static void submit_share(stratum_instance_t *client, const int64_t jobid, const 
 			      "ntime", ntime, "nonce", nonce, "client_id", client->id,
 			      "proxy", client->proxyid, "subproxy", client->subproxyid,
 			      "version_mask", version_mask);
+	/* PPS Mais Brasil (C5): what the generator needs to write this share's
+	 * upstream verdict; absent for a share not accepted locally */
+	if (us) {
+		yyjson_mut_val *root = yyjson_mut_doc_get_root(doc);
+
+		yyjson_mut_obj_add_strcpy(doc, root, "vhash", us->hash);
+		yyjson_mut_obj_add_strcpy(doc, root, "vuser", us->username);
+		yyjson_mut_obj_add_strcpy(doc, root, "vworker", us->workername);
+		yyjson_mut_obj_add_real(doc, root, "vdiff", us->diff);
+		yyjson_mut_obj_add_strcpy(doc, root, "vcdate", us->createdate);
+		if (us->logfile)
+			yyjson_mut_obj_add_strcpy(doc, root, "vlog", us->logfile);
+	}
 	generator_add_send(doc);
+}
+
+/* PPS Mais Brasil (C5): build the upstream verdict line of one locally
+ * accepted share. Field order is the contract's; "forwarded" is appended. */
+static yyjson_mut_doc *upstream_verdict_doc(const upstream_share_t *us, const bool result,
+					    const char *uerror, const char *udate)
+{
+	yyjson_mut_doc *doc = yyjson_mut_doc_new(&ckyyalc);
+	yyjson_mut_val *root = yyjson_mut_obj(doc);
+
+	yyjson_mut_doc_set_root(doc, root);
+	yyjson_mut_obj_add_str(doc, root, "type", "upstream");
+	yyjson_mut_obj_add_strcpy(doc, root, "hash", us->hash);
+	yyjson_mut_obj_add_strcpy(doc, root, "username", us->username ? us->username : "");
+	yyjson_mut_obj_add_strcpy(doc, root, "workername", us->workername ? us->workername : "");
+	yyjson_mut_obj_add_int(doc, root, "proxyid", us->proxyid);
+	yyjson_mut_obj_add_int(doc, root, "subproxyid", us->subproxyid);
+	yyjson_mut_obj_add_real(doc, root, "diff", us->diff);
+	yyjson_mut_obj_add_strcpy(doc, root, "createdate", us->createdate);
+	yyjson_mut_obj_add_bool(doc, root, "uresult", result);
+	if (uerror)
+		yyjson_mut_obj_add_strcpy(doc, root, "uerror", uerror);
+	else
+		yyjson_mut_obj_add_null(doc, root, "uerror");
+	yyjson_mut_obj_add_strcpy(doc, root, "udate", udate);
+	yyjson_mut_obj_add_bool(doc, root, "forwarded", us->forwarded);
+	return doc;
+}
+
+/* PPS Mais Brasil (C5, C6): the upstream verdict of one locally accepted
+ * share, from the generator (answer, drop or timeout) or from parse_submit
+ * (accepted below the upstream diff, so never forwarded). Appends the
+ * verdict line to the share's sharelog and adds its diff to ushares or
+ * urejected of the user and worker. Called exactly once per locally accepted
+ * proxied share, from any thread, with no stratifier lock held. */
+void stratifier_upstream_verdict(const upstream_share_t *us, const bool result, const char *uerror)
+{
+	sdata_t *sdata = ckpool.sdata;
+	worker_instance_t *worker = NULL;
+	user_instance_t *user;
+	yyjson_mut_doc *doc;
+	int64_t credit;
+	char udate[64];
+	ts_t now;
+
+	if (unlikely(!us || !sdata))
+		return;
+	ts_realtime(&now);
+	snprintf(udate, sizeof(udate), "%lu,%lu", (unsigned long)now.tv_sec,
+		 (unsigned long)now.tv_nsec);
+
+	if (us->logfile && ckpool.logshares) {
+		FILE *fp;
+
+		doc = upstream_verdict_doc(us, result, uerror, udate);
+		fp = fopen(us->logfile, "ae");
+		if (likely(fp)) {
+			if (unlikely(!yyjson_mut_write_fp(fp, doc, YYJSON_WRITE_NEWLINE_AT_END, NULL, NULL)))
+				LOGERR("Failed to write upstream verdict to sharelog %s", us->logfile);
+			if (unlikely(fclose(fp)))
+				LOGERR("Failed to close sharelog %s", us->logfile);
+		} else
+			LOGERR("Failed to fopen %s for upstream verdict", us->logfile);
+		yyjson_mut_doc_free(doc);
+	}
+	if (!result)
+		LOGINFO("Upstream verdict for %s share %s: %s", us->workername, us->hash,
+			uerror ? uerror : "rejected");
+
+	/* Same units as user->shares, which adds the credited diff to an
+	 * int64_t share by share */
+	credit = us->diff;
+	user = us->username ? find_user(sdata, us->username) : NULL;
+	if (unlikely(!user))
+		return;
+	ck_rlock(&sdata->instance_lock);
+	if (us->workername)
+		worker = __get_worker(user, us->workername);
+	ck_runlock(&sdata->instance_lock);
+	if (result) {
+		__atomic_add_fetch(&user->ushares, credit, __ATOMIC_RELAXED);
+		if (worker)
+			__atomic_add_fetch(&worker->ushares, credit, __ATOMIC_RELAXED);
+	} else {
+		__atomic_add_fetch(&user->urejected, credit, __ATOMIC_RELAXED);
+		if (worker)
+			__atomic_add_fetch(&worker->urejected, credit, __ATOMIC_RELAXED);
+	}
 }
 
 static bool record_best_diff(sdata_t *sdata, user_instance_t *user, worker_instance_t *worker,
@@ -9633,7 +10141,8 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 			 enum share_err *err_code)
 {
 	bool share = false, result = false, invalid = true, submit = false, stale = false;
-	bool rate_submit;
+	bool rate_submit, stale_new, proxy_wb = false;
+	double cdiff;
 	const char *workername, *job_id, *ntime, *version_mask;
 	double diff = client->diff, wdiff = 0, sdiff = -1;
 	char hexhash[68] = {}, sharehash[32], cdfield[64];
@@ -9695,9 +10204,13 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 
 	version_mask = yyjson_mut_get_str(yyjson_mut_arr_get(params_val, 5));
 	if (version_mask && strlen(version_mask) && validhex(version_mask)) {
+		/* PPS Mais Brasil: in proxy mode only the bits the bound
+		 * upstream granted (fail closed) */
+		const uint32_t allowed = client_vr_mask(client);
+
 		sscanf(version_mask, "%x", &version_mask32);
 		// check version mask
-		if (version_mask32 && ((~ckpool.version_mask) & version_mask32) != 0) {
+		if (version_mask32 && ((~allowed) & version_mask32) != 0) {
 			// means client changed some bits which server doesn't allow to change
 			err = SE_INVALID_VERSION_MASK;
 			/* NOTICE, not INFO: the goto below leaves parse_submit
@@ -9706,8 +10219,8 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 			 * Prints the parsed values only -- the raw params[5]
 			 * string is client controlled and unsanitised. */
 			LOGNOTICE("Rejected client %s out of mask version bits: sent %08x, pool mask %08x, disallowed %08x",
-				  client->identity, version_mask32, ckpool.version_mask,
-				  version_mask32 & ~ckpool.version_mask);
+				  client->identity, version_mask32, allowed,
+				  version_mask32 & ~allowed);
 			goto out;
 		}
 	}
@@ -9738,6 +10251,13 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 	wdiff = wb->diff;
 	strncpy(idstring, wb->idstring, 20);
 	ASPRINTF(&fname, "%s.sharelog", wb->logdir);
+	proxy_wb = wb->proxy;
+	if (unlikely(wb->resubscribed)) {
+		/* PPS Mais Brasil: a job from before the upstream subscribed
+		 * again; the upstream no longer knows it. */
+		err = SE_STALE;
+		goto out_put;
+	}
 	/* Fix broken clients sending too many/few chars. Nonce2 is part of the
 	 * read-only json so use a temporary buffer sized to the workbase. */
 	len = wb->enonce2varlen * 2;
@@ -9819,8 +10339,11 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 		goto out_submit;
 	}
 no_stale:
-	/* Ntime cannot be less, but allow forward ntime rolling up to max */
-	if ((uint32_t)(ntime32 - wb->ntime32) > 7000) {
+	/* Ntime cannot be less, but allow forward ntime rolling up to max.
+	 * PPS Mais Brasil: an upstream pool takes shares at most 600 seconds
+	 * ahead of its job (and a node rejects a block more than two hours
+	 * ahead), so in proxy mode anything further is not credited. */
+	if ((uint32_t)(ntime32 - wb->ntime32) > (ckpool.proxy ? PROXY_NTIME_WINDOW : 7000)) {
 		err = SE_NTIME_INVALID;
 		goto out_put;
 	}
@@ -9867,20 +10390,34 @@ out_nowb:
 	}  else
 		LOGINFO("Rejected client %s invalid share %s", client->identity, SHARE_ERR(err));
 
-	/* Submit share to upstream pool in proxy mode. We submit valid and
-	 * stale shares and filter out the rest. */
-	if (wb && wb->proxy && submit) {
-		LOGINFO("Submitting share upstream: %s", hexhash);
-		submit_share(client, id, nonce2, ntime, nonce, version_mask32);
+	/* PPS Mais Brasil (I-25): a stale share is forwarded on the chance the
+	 * upstream still takes it, but only once: a replay of the same hash is
+	 * neither forwarded again nor counted again. Latency-grace shares
+	 * already accepted went through the dupe check above. */
+	stale_new = true;
+	if (stale && !result && submit) {
+		stale_new = new_share(sdata, hash, id);
+		if (!stale_new) {
+			LOGINFO("Not forwarding replayed stale share from client %s: %s",
+				client->identity, hexhash);
+			submit = false;
+		}
 	}
+
+	/* PPS Mais Brasil (I-13): credit at most the upstream diff of the job,
+	 * which is all the upstream credits for the share, whatever diff the
+	 * client was given (a d= pin, the highdiff floor or a rental floor). */
+	cdiff = diff;
+	if (ckpool.proxy && result && wdiff > 0 && wdiff < cdiff)
+		cdiff = wdiff;
 
 	/* Stale rejects may contribute to rate estimates only once and at
 	 * the credited difficulty. Keep upstream forwarding independent, and
 	 * do not recheck duplicates for latency-grace shares already accepted. */
 	rate_submit = submit;
 	if (stale && !result && rate_submit)
-		rate_submit = sdiff >= diff && new_share(sdata, hash, id);
-	add_submit(client, diff, result, rate_submit);
+		rate_submit = sdiff >= diff && stale_new;
+	add_submit(client, cdiff, result, rate_submit);
 
 	/* Record the version bits the client actually submitted (params[5],
 	 * BIP310 version rolling), which every other submitted field in this
@@ -9900,7 +10437,7 @@ out_nowb:
 		"nonce2", nonce2,
 		"nonce", nonce,
 		"ntime", ntime,
-		"diff", diff,
+		"diff", cdiff,
 		"sdiff", sdiff,
 		"hash", hexhash,
 		"result", result,
@@ -9940,6 +10477,35 @@ out_nowb:
 	if (ckpool.remote)
 		upstream_yydoc_msgtype(doc, SM_SHARE);
 	yyjson_mut_doc_free(doc);
+
+	/* Submit share to upstream pool in proxy mode. We submit valid and
+	 * stale shares and filter out the rest. PPS Mais Brasil: after the
+	 * share line is written, so its verdict line (C5) always follows it,
+	 * and a locally accepted share carries what that line needs. One
+	 * accepted below the upstream diff is not forwarded (the upstream
+	 * would not take it) and gets its verdict now: credited, as the
+	 * upstream credits the forwarded ones at its higher diff. */
+	if (proxy_wb && (submit || result)) {
+		upstream_share_t us = {}, *usp = NULL;
+
+		if (result) {
+			snprintf(us.hash, sizeof(us.hash), "%s", hexhash);
+			snprintf(us.createdate, sizeof(us.createdate), "%s", cdfield);
+			us.username = user->username;
+			us.workername = client->workername;
+			us.logfile = ckpool.logshares ? fname : NULL;
+			us.proxyid = client->proxyid;
+			us.subproxyid = client->subproxyid;
+			us.diff = cdiff;
+			us.forwarded = submit;
+			usp = &us;
+		}
+		if (submit) {
+			LOGINFO("Submitting share upstream: %s", hexhash);
+			submit_share(client, id, nonce2, ntime, nonce, version_mask32, usp);
+		} else
+			stratifier_upstream_verdict(usp, true, NULL);
+	}
 out:
 	/* Every rejected submission leaves through here except the no
 	 * workbase case above, which accounts for itself. A rejected share
@@ -10181,6 +10747,10 @@ static void suggest_diff(stratum_instance_t *client, const char *method,
 	client->diff_change_job_id = client->sdata->workbase_id;
 	client->old_diff = client->diff;
 	client->diff = sdiff;
+	/* PPS Mais Brasil (I-13) */
+	clamp_to_upstream_diff(client);
+	if (client->diff == client->old_diff)
+		return;
 	stratum_send_diff(ckpool.sdata, client);
 }
 
@@ -10335,6 +10905,16 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 		yyjson_mut_doc_set_root(doc, root);
 
 		stratum_add_yysend(sdata, doc, client_id, SM_SUBSCRIBERESULT);
+		/* PPS Mais Brasil: bound to an upstream that granted other bits
+		 * than the one its mining.configure was answered for */
+		if (ckpool.proxy && client->subscribed && client->vr_configured) {
+			uint32_t mask = client->vr_req & client_vr_mask(client);
+
+			if (mask != client->vr_offered) {
+				client->vr_offered = mask;
+				stratum_send_version_mask(sdata, client, mask);
+			}
+		}
 		if (likely(client->subscribed))
 			init_client(client, client_id);
 		return;
@@ -10416,21 +10996,52 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 		return;
 	}
 
-        if (cmdmatch(method, "mining.configure")) {
+	if (cmdmatch(method, "mining.configure")) {
+		yyjson_mut_val *root, *opts, *res;
+		uint32_t req = 0xffffffff, offer;
 		yyjson_mut_doc *doc;
-		yyjson_mut_val *root;
-
 		char version_str[12];
 
 		LOGINFO("Mining configure requested from %s %s", client->identity,
 			client->address);
-		sprintf(version_str, "%08x", ckpool.version_mask);
+		/* BIP310: the miner may name the bits it can roll; offer the
+		 * intersection with ours. PPS Mais Brasil: in proxy mode also
+		 * with what the upstream granted (fail closed): the bound
+		 * upstream's, or before subscribe the current best one's. */
+		opts = yyjson_mut_is_arr(params_val) ? yyjson_mut_arr_get(params_val, 1) : NULL;
+		if (opts && yyjson_mut_is_obj(opts)) {
+			const char *mstr = yyjson_mut_get_str(yyjson_mut_obj_get(opts, "version-rolling.mask"));
+			uint32_t parsed;
+
+			if (mstr && parse_version_mask(mstr, &parsed))
+				req = parsed;
+		}
+		offer = ckpool.version_mask & req;
+		if (ckpool.proxy) {
+			sdata_t *ckp_sdata = ckpool.sdata;
+			uint32_t granted = 0;
+
+			mutex_lock(&ckp_sdata->proxy_lock);
+			if (client->proxy)
+				granted = client->proxy->vr_mask;
+			else if (ckp_sdata->proxy)
+				granted = ckp_sdata->proxy->vr_mask;
+			mutex_unlock(&ckp_sdata->proxy_lock);
+			offer &= granted;
+		}
+		client->vr_req = req;
+		client->vr_offered = offer;
+		client->vr_configured = offer != 0;
+		sprintf(version_str, "%08x", offer);
 
 		doc = yyjson_mut_doc_new(&ckyyalc);
-		root = yyjson_mut_pack_val(doc, "{s{sbss}sosn}",
-			"result",
-			"version-rolling", true,
-			"version-rolling.mask", version_str,
+		if (offer)
+			res = yyjson_mut_pack_val(doc, "{sbss}", "version-rolling", true,
+						  "version-rolling.mask", version_str);
+		else
+			res = yyjson_mut_pack_val(doc, "{sb}", "version-rolling", false);
+		root = yyjson_mut_pack_val(doc, "{sososn}",
+			"result", res,
 			"id", id_val,
 			"error");
 		yyjson_mut_doc_set_root(doc, root);
@@ -11490,6 +12101,14 @@ static void srecv_process(smsg_t *msg)
 			client = __stratum_add_instance(msg->client_id, address, server);
 			if (!client->port)
 				client->port = port;
+			/* PPS Mais Brasil (I-25): per address connection cap */
+			if (ckpool.maxclientsperip > 0 && client->ip_counted &&
+			    client->ip_count > ckpool.maxclientsperip && !client->dropped) {
+				LOGINFO("Refusing client %"PRId64" from %s: %d connections from that address, maxclientsperip %d",
+					msg->client_id, address, client->ip_count, ckpool.maxclientsperip);
+				record_drop_reason(client, DR_IP_LIMIT, 0);
+				client->dropped = true;
+			}
 			/* May be an existing instance another receive thread
 			 * created for this id while we were adding ours */
 			if (unlikely(client->dropped))
@@ -11535,6 +12154,8 @@ static void srecv_process(smsg_t *msg)
 		parse_instance_msg(sdata, msg, client);
 	dec_instance_ref(sdata, client);
 out:
+	if (msg && msg->qid >= 0)
+		srecv_pending_done(sdata, msg->qid);
 	free_smsg(msg);
 	free(buf);
 }
@@ -11761,6 +12382,10 @@ static void sauth_process(json_params_t *jp)
 		if (mindiff != client->diff)
 			client->diff = mindiff;
 	}
+	/* PPS Mais Brasil (I-13): the floor just applied (highdiff port,
+	 * suggest_difficulty, d= pin) must not put it back above the upstream */
+	if (clamp_to_upstream_diff(client))
+		client->old_diff = client->diff;
 
 	/* Send the difficulty immediately after the authorisation response
 	 * regardless of whether it changed here. NiceHash and MiningRigRentals
@@ -12043,6 +12668,16 @@ static void lazy_drop_client(stratum_instance_t *client, const int reason)
 	connector_drop_client(client->id, client_drop_reason(client));
 }
 
+/* PPS Mais Brasil (C6): ushares (diff of locally accepted shares the
+ * upstream accepted) and urejected (rejected, dropped or timed out), in the
+ * units of "shares", appended to a users/ user or worker object. */
+static void add_upstream_counts(yyjson_mut_doc *doc, yyjson_mut_val *obj, int64_t *ushares,
+				int64_t *urejected)
+{
+	yyjson_mut_obj_add_int(doc, obj, "ushares", __atomic_load_n(ushares, __ATOMIC_RELAXED));
+	yyjson_mut_obj_add_int(doc, obj, "urejected", __atomic_load_n(urejected, __ATOMIC_RELAXED));
+}
+
 /* PPS Mais Brasil: set by statsupdate once a pass that started after the
  * shutdown signal has written users/ (see stratifier_shutdown_stats). */
 static volatile bool stats_final_done;
@@ -12081,6 +12716,10 @@ static void *statsupdate(void __maybe_unused *arg)
 		bool final_pass = ckpool.shutdown;
 		/* Set by the previous minute when it was cut at 00:00:00 UTC */
 		bool day_pass = midnight_pass;
+		/* PPS Mais Brasil (I-25): drop sessions of usernames removed
+		 * from the userlist */
+		bool revoke = userlist_revocation_ready();
+		int revoked = 0;
 
 		midnight_pass = false;
 
@@ -12125,6 +12764,12 @@ static void *statsupdate(void __maybe_unused *arg)
 				connector_drop_client(client->id, client_drop_reason(client));
 			else if (remote_server(client)) {
 				/* Do nothing to these */
+			} else if (revoke && client->authorised &&
+				   !userlist_still_allows(client->workername)) {
+				LOGNOTICE("Dropping client %s worker %s: username no longer registered",
+					  client->identity, client->workername);
+				lazy_drop_client(client, DR_USER_REVOKED);
+				revoked++;
 			} else if (!client->authorised) {
 				/* Test for clients that haven't authed in over a minute
 				 * and drop them lazily */
@@ -12161,6 +12806,9 @@ static void *statsupdate(void __maybe_unused *arg)
 				__inc_instance_ref(client);
 			ck_wunlock(&sdata->instance_lock);
 		}
+
+		if (revoked)
+			LOGWARNING("Dropped %d client(s) whose username left the userlist", revoked);
 
 		user = NULL;
 
@@ -12256,6 +12904,8 @@ static void *statsupdate(void __maybe_unused *arg)
 				"rejectrate5m", rsuffix5,
 				"rejectrate1hr", rsuffix60);
 			root = yyjson_mut_doc_get_root(doc);
+			/* PPS Mais Brasil (C6): appended, every field above kept */
+			add_upstream_counts(doc, root, &user->ushares, &user->urejected);
 
 			if (user->remote_workers) {
 				remote_workers += user->remote_workers;
@@ -12347,6 +12997,7 @@ static void *statsupdate(void __maybe_unused *arg)
 					"disconnects", worker->disconnects,
 					"lastdisconnect", worker->last_disconnect,
 					"lastdisconnectreason", disconnect_reason(worker));
+				add_upstream_counts(doc, wval, &worker->ushares, &worker->urejected);
 				yyjson_mut_arr_append(workers_arr, wval);
 			}
 
@@ -13161,6 +13812,7 @@ void *stratifier(void *arg)
 	sdata->stxnq = create_ckmsgq("stxnq", &send_transactions);
 	/* One single-thread queue per receive shard, see srecv_add() */
 	sdata->srecv_shards = threads;
+	srecv_pending_init(threads);
 	sdata->srecvs = ckalloc(sizeof(ckmsgq_t *) * threads);
 	for (shard = 0; shard < threads; shard++) {
 		char qname[16];

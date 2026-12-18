@@ -23,6 +23,7 @@
 #include "bitcoin.h"
 #include "uthash.h"
 #include "utlist.h"
+#include "logmask.h"
 #ifdef HAVE_SV2
 #include "sv2_types.h"
 #include "sv2_codec.h"
@@ -103,6 +104,12 @@ struct share_msg {
 	int64_t client_id;
 	time_t submit_time;
 	double diff;
+	/* PPS Mais Brasil: the upstream the share was queued for, so only that
+	 * upstream's answer settles it, and the verdict owed for it (C5); NULL
+	 * when the share was not accepted locally and is owed none. */
+	int proxyid;
+	int subproxyid;
+	upstream_share_t *us;
 };
 
 typedef struct share_msg share_msg_t;
@@ -377,7 +384,7 @@ static bool server_alive(server_instance_t *si, bool pinging)
 	dealloc(cs->auth);
 	cs->auth = http_base64(userpass);
 	if (!cs->auth) {
-		LOGWARNING("Failed to create base64 auth from %s", userpass);
+		LOGWARNING("Failed to create base64 auth for %s", si->auth);
 		dealloc(userpass);
 		return ret;
 	}
@@ -1805,6 +1812,8 @@ static void close_proxy_socket(proxy_instance_t *proxy, proxy_instance_t *subpro
 	}
 }
 
+static void drop_proxy_shares(gdata_t *gdata, const int id, const int subid, const char *reason);
+
 /* Remove the subproxy from the proxi list and put it on the dead list.
  * Further use of a non-parent subproxy pointer is invalid after return
  * (instance may already be zeroed and on the recycle list). Parent proxies
@@ -1818,6 +1827,8 @@ static void disable_subproxy(gdata_t *gdata, proxy_instance_t *proxi, proxy_inst
 
 	subproxy->alive = false;
 	subid = subproxy->subid;
+	/* PPS Mais Brasil (C5): answers can no longer come on this connection */
+	drop_proxy_shares(gdata, subproxy->id, subid, "dropped: upstream connection lost");
 	send_stratifier_deadproxy(subproxy->id, subid);
 	close_proxy_socket(proxi, subproxy);
 	if (parent_proxy(subproxy))
@@ -2106,6 +2117,38 @@ static void send_notify(proxy_instance_t *proxi, notify_instance_t *ni)
 	send_diff(proxi);
 }
 
+/* PPS Mais Brasil: tell the stratifier this upstream's version rolling mask
+ * changed, so miners bound to it get mining.set_version_mask */
+static void send_vrmask(proxy_instance_t *proxi)
+{
+	char buf[128];
+
+	snprintf(buf, sizeof(buf), "vrmask={\"proxy\":%d,\"subproxy\":%d,\"vrmask\":%u}",
+		 proxi->id, proxi->subid, proxi->version_rolling ? proxi->vr_mask : 0);
+	send_proc(ckpool.stratifier, buf);
+}
+
+/* PPS Mais Brasil: mining.set_version_mask from the upstream (BIP310) changes
+ * the bits it will accept from now on. Never more than we asked for. */
+static bool parse_set_version_mask(proxy_instance_t *proxi, yyjson_val *params)
+{
+	yyjson_val *arg = yyjson_is_arr(params) ? yyjson_arr_get(params, 0) : NULL;
+	uint32_t mask = 0;
+
+	if (!arg || !yyjson_is_str(arg) || !parse_version_mask(yyjson_get_str(arg), &mask)) {
+		LOGNOTICE("Proxy %d:%d %s sent an invalid mining.set_version_mask: version rolling off",
+			  proxi->id, proxi->subid, proxi->url);
+		mask = 0;
+	}
+	proxi->vr_mask = mask & ckpool.version_mask;
+	proxi->version_rolling = proxi->vr_mask != 0;
+	proxi->vr_warned = false;
+	LOGNOTICE("Proxy %d:%d %s set version mask %08x (granted %08x)",
+		  proxi->id, proxi->subid, proxi->url, mask, proxi->vr_mask);
+	send_vrmask(proxi);
+	return true;
+}
+
 static bool parse_method(proxy_instance_t *proxi, const char *msg)
 {
 	yyjson_val *val, *method, *err_val, *params;
@@ -2175,6 +2218,11 @@ static bool parse_method(proxy_instance_t *proxi, const char *msg)
 		ret = parse_diff(proxi, params);
 		if (likely(ret))
 			send_diff(proxi);
+		goto out;
+	}
+
+	if (cmdmatch(buf, "mining.set_version_mask")) {
+		ret = parse_set_version_mask(proxi, params);
 		goto out;
 	}
 
@@ -2315,6 +2363,10 @@ static void send_subscribe(proxy_instance_t *proxi)
 			      "proxy", proxi->id, "subproxy", proxi->subid,
 			      "enonce1", proxi->enonce1, "nonce2len", proxi->nonce2len,
 			      "global", proxi->global, "userid", proxi->userid);
+	/* PPS Mais Brasil: the version rolling mask this upstream granted, 0
+	 * for none, so the stratifier never offers miners more (fail closed) */
+	yyjson_mut_obj_add_uint(doc, yyjson_mut_doc_get_root(doc), "vrmask",
+				proxi->version_rolling ? proxi->vr_mask : 0);
 	msg = yyjson_mut_write(doc, 0, NULL);
 	yyjson_mut_doc_free(doc);
 	ASPRINTF(&buf, "subscribe=%s", msg);
@@ -2366,28 +2418,175 @@ static void stratifier_reconnect_client(const int64_t id)
 	send_proc(ckpool.stratifier, buf);
 }
 
-/* Add a share to the gdata share hashlist. Returns the share id */
-static int64_t add_share(gdata_t *gdata, const int64_t client_id, const double diff)
+/* PPS Mais Brasil (C5): the verdict owed for a forwarded share, read from the
+ * fields the stratifier put in it. NULL when the share carries none (it was
+ * not accepted locally, e.g. a stale share forwarded on the chance the
+ * upstream still takes it). */
+static upstream_share_t *upstream_share_from(yyjson_mut_val *val)
 {
-	share_msg_t *share = ckzalloc(sizeof(share_msg_t)), *tmpshare;
+	const char *hash, *user, *worker, *cdate, *logfile;
+	upstream_share_t *us;
+
+	hash = yyjson_mut_get_str(yyjson_mut_obj_get(val, "vhash"));
+	if (!hash)
+		return NULL;
+	user = yyjson_mut_get_str(yyjson_mut_obj_get(val, "vuser"));
+	worker = yyjson_mut_get_str(yyjson_mut_obj_get(val, "vworker"));
+	cdate = yyjson_mut_get_str(yyjson_mut_obj_get(val, "vcdate"));
+	logfile = yyjson_mut_get_str(yyjson_mut_obj_get(val, "vlog"));
+	us = ckzalloc(sizeof(upstream_share_t));
+	snprintf(us->hash, sizeof(us->hash), "%s", hash);
+	snprintf(us->createdate, sizeof(us->createdate), "%s", cdate ? cdate : "");
+	us->username = strdup(user ? user : "");
+	us->workername = strdup(worker ? worker : "");
+	us->logfile = logfile ? strdup(logfile) : NULL;
+	yyjson_mut_obj_get_int(&us->proxyid, val, "proxy");
+	yyjson_mut_obj_get_int(&us->subproxyid, val, "subproxy");
+	yyjson_mut_obj_get_double(&us->diff, val, "vdiff");
+	us->forwarded = true;
+	return us;
+}
+
+static void free_upstream_share(upstream_share_t *us)
+{
+	if (!us)
+		return;
+	free(us->username);
+	free(us->workername);
+	free(us->logfile);
+	free(us);
+}
+
+/* Settle a share that has left the hashtable: write its verdict, if one is
+ * owed, and free it. Never called with share_lock held, since the verdict
+ * writes the sharelog and takes the stratifier's instance_lock. */
+static void settle_share(share_msg_t *share, const bool result, const char *uerror)
+{
+	if (share->us) {
+		stratifier_upstream_verdict(share->us, result, uerror);
+		free_upstream_share(share->us);
+	}
+	free(share);
+}
+
+/* Unlink share id from the hashtable. NULL when it is no longer there: it
+ * was answered, dropped or timed out already, and has had its verdict. */
+static share_msg_t *take_share(gdata_t *gdata, const int64_t id)
+{
+	share_msg_t *share;
+
+	mutex_lock(&gdata->share_lock);
+	HASH_FIND_I64(gdata->shares, &id, share);
+	if (share)
+		HASH_DEL(gdata->shares, share);
+	mutex_unlock(&gdata->share_lock);
+	return share;
+}
+
+/* A share that is never sent upstream after all */
+static void drop_share(gdata_t *gdata, const int64_t id, const char *reason)
+{
+	share_msg_t *share = take_share(gdata, id);
+
+	if (share)
+		settle_share(share, false, reason);
+}
+
+/* Whether share id is still waiting to be sent or answered */
+static bool share_pending(gdata_t *gdata, const int64_t id)
+{
+	share_msg_t *share;
+
+	mutex_lock(&gdata->share_lock);
+	HASH_FIND_I64(gdata->shares, &id, share);
+	mutex_unlock(&gdata->share_lock);
+	return share != NULL;
+}
+
+/* Settle every share still waiting on upstream id:subid, used when its
+ * connection is lost or re-established: answers to them can no longer come. */
+static void drop_proxy_shares(gdata_t *gdata, const int id, const int subid, const char *reason)
+{
+	share_msg_t *share, *tmpshare, *dropped = NULL;
+
+	mutex_lock(&gdata->share_lock);
+	HASH_ITER(hh, gdata->shares, share, tmpshare) {
+		if (share->proxyid != id || share->subproxyid != subid)
+			continue;
+		HASH_DEL(gdata->shares, share);
+		share->hh.next = dropped;
+		dropped = share;
+	}
+	mutex_unlock(&gdata->share_lock);
+
+	while (dropped) {
+		share = dropped;
+		dropped = (share_msg_t *)share->hh.next;
+		settle_share(share, false, reason);
+	}
+}
+
+/* Shares with no answer UPSTREAM_VERDICT_TIMEOUT seconds after they were
+ * queued get the verdict "timeout". */
+static void age_shares(gdata_t *gdata, const time_t now)
+{
+	share_msg_t *share, *tmpshare, *aged = NULL;
+
+	mutex_lock(&gdata->share_lock);
+	HASH_ITER(hh, gdata->shares, share, tmpshare) {
+		if (share->submit_time < now - UPSTREAM_VERDICT_TIMEOUT) {
+			HASH_DEL(gdata->shares, share);
+			share->hh.next = aged;
+			aged = share;
+		}
+	}
+	mutex_unlock(&gdata->share_lock);
+
+	while (aged) {
+		share = aged;
+		aged = (share_msg_t *)share->hh.next;
+		settle_share(share, false, "timeout");
+	}
+}
+
+/* A share dropped before it ever made the hashtable */
+static void drop_unqueued_share(yyjson_mut_val *val, const char *reason)
+{
+	upstream_share_t *us = upstream_share_from(val);
+
+	if (us) {
+		stratifier_upstream_verdict(us, false, reason);
+		free_upstream_share(us);
+	}
+}
+
+/* Add a share to the gdata share hashlist. Returns the share id */
+static int64_t add_share(gdata_t *gdata, const int64_t client_id, const proxy_instance_t *proxi,
+			 yyjson_mut_val *val)
+{
+	share_msg_t *share = ckzalloc(sizeof(share_msg_t));
 	time_t now;
 	int64_t ret;
 
 	share->submit_time = now = time(NULL);
 	share->client_id = client_id;
-	share->diff = diff;
+	share->diff = proxi->diff;
+	share->proxyid = proxi->id;
+	share->subproxyid = proxi->subid;
+	share->us = upstream_share_from(val);
 
-	/* Add new share entry to the share hashtable. Age old shares */
+	/* Add new share entry to the share hashtable. Share ids start above
+	 * the fixed ids of our own requests (configure 1, suggest 41, auth 42)
+	 * so the answer to one of those is never taken for a share's. */
 	mutex_lock(&gdata->share_lock);
+	if (unlikely(gdata->share_id < 0x10000))
+		gdata->share_id = 0x10000;
 	ret = share->id64 = gdata->share_id++;
 	HASH_ADD_I64(gdata->shares, id64, share);
-	HASH_ITER(hh, gdata->shares, share, tmpshare) {
-		if (share->submit_time < now - 120) {
-			HASH_DEL(gdata->shares, share);
-			free(share);
-		}
-	}
 	mutex_unlock(&gdata->share_lock);
+
+	/* Age old shares */
+	age_shares(gdata, now);
 
 	return ret;
 }
@@ -2421,6 +2620,7 @@ static void submit_share(gdata_t *gdata, yyjson_mut_doc *doc)
 	if (unlikely(!proxy)) {
 		LOGINFO("Client %"PRId64" sending shares to non existent proxy %d, dropping",
 			client_id, id);
+		drop_unqueued_share(val, "dropped: upstream gone");
 		stratifier_reconnect_client(client_id);
 		goto out;
 	}
@@ -2428,20 +2628,31 @@ static void submit_share(gdata_t *gdata, yyjson_mut_doc *doc)
 	if (unlikely(!proxi)) {
 		LOGINFO("Client %"PRId64" sending shares to non existent subproxy %d:%d, dropping",
 			client_id, id, subid);
+		drop_unqueued_share(val, "dropped: upstream gone");
 		stratifier_reconnect_client(client_id);
 		goto out;
 	}
 	if (!proxi->alive) {
 		LOGINFO("Client %"PRId64" sending shares to dead subproxy %d:%d, dropping",
 			client_id, id, subid);
+		drop_unqueued_share(val, "dropped: upstream dead");
 		stratifier_reconnect_client(client_id);
 		goto out;
 	}
 #ifdef HAVE_SV2
 	if (proxi->sv2) {
 		/* Encode SubmitSharesExtended and send on the Noise transport,
-		 * never SV1 JSON. Accounting happens on SubmitShares.Success/.Error. */
+		 * never SV1 JSON. Accounting happens on SubmitShares.Success/.Error.
+		 * PPS Mais Brasil: SV2 answers are per batch of sequence numbers
+		 * and are not matched to shares here, so the verdict is written as
+		 * sent; see README-CSPROXY.md. */
+		upstream_share_t *us = upstream_share_from(val);
+
 		sv2_proxy_submit_share(proxi, val, client_id);
+		if (us) {
+			stratifier_upstream_verdict(us, true, "sv2: not tracked per share");
+			free_upstream_share(us);
+		}
 		goto out;
 	}
 #endif
@@ -2449,7 +2660,7 @@ static void submit_share(gdata_t *gdata, yyjson_mut_doc *doc)
 	success = true;
 	msg = ckzalloc(sizeof(stratum_msg_t));
 	msg->doc = doc;
-	share_id = add_share(gdata, client_id, proxi->diff);
+	share_id = add_share(gdata, client_id, proxi, val);
 	yyjson_mut_obj_add_int(doc, val, "id", share_id);
 
 	/* Add the new message to the psend list */
@@ -2527,12 +2738,47 @@ static void account_shares(proxy_instance_t *proxy, const double diff, const boo
 	mutex_unlock(&parent->proxy_lock);
 }
 
+/* PPS Mais Brasil (C5): the upstream's reason for rejecting a share, as
+ * text: the message of a [code, "message", data] error, a string error as is,
+ * or the error JSON itself. Printable ASCII only and bounded, since it is
+ * upstream controlled and lands in the sharelog. */
+static void upstream_error_text(yyjson_val *err_val, char *buf, const size_t len)
+{
+	yyjson_val *msg = NULL;
+	char *tmp = NULL;
+	const char *src;
+	size_t i, o = 0;
+
+	if (err_val && yyjson_is_arr(err_val))
+		msg = yyjson_arr_get(err_val, 1);
+	else if (err_val && yyjson_is_obj(err_val))
+		msg = yyjson_obj_get(err_val, "message");
+	else if (err_val && yyjson_is_str(err_val))
+		msg = err_val;
+	if (msg && yyjson_is_str(msg))
+		src = yyjson_get_str(msg);
+	else if (err_val && !yyjson_is_null(err_val))
+		src = tmp = yyjson_val_write(err_val, 0, NULL);
+	else
+		src = NULL;
+	if (!src || !*src)
+		src = "rejected";
+	for (i = 0; src[i] && o + 1 < len; i++) {
+		unsigned char c = src[i];
+
+		buf[o++] = (c >= 0x20 && c < 0x7f) ? (char)c : '?';
+	}
+	buf[o] = '\0';
+	free(tmp);
+}
+
 /* Returns zero if it is not recognised as a share, 1 if it is a valid share
  * and -1 if it is recognised as a share but invalid. */
 static int parse_share(gdata_t *gdata, proxy_instance_t *proxi, const char *buf)
 {
-	yyjson_val *val, *idval;
+	yyjson_val *val, *idval, *err_val = NULL;
 	yyjson_doc *doc = NULL;
+	char uerror[160] = "";
 	bool result = false;
 	share_msg_t *share;
 	int ret = 0;
@@ -2553,9 +2799,8 @@ static int parse_share(gdata_t *gdata, proxy_instance_t *proxi, const char *buf)
 	{
 		yyjson_val *res_val = yyjson_obj_get(val, "result");
 
+		err_val = yyjson_obj_get(val, "error");
 		if (!yyjson_is_bool(res_val)) {
-			yyjson_val *err_val = yyjson_obj_get(val, "error");
-
 			if (unlikely(!(yyjson_is_null(res_val) && err_val && !yyjson_is_null(err_val)))) {
 				LOGINFO("Failed to find result in upstream json msg: %s", buf);
 				goto out;
@@ -2564,9 +2809,16 @@ static int parse_share(gdata_t *gdata, proxy_instance_t *proxi, const char *buf)
 		} else
 			result = yyjson_get_bool(res_val);
 	}
+	if (!result)
+		upstream_error_text(err_val, uerror, sizeof(uerror));
 
+	/* Only the upstream a share was sent to may settle it: share ids are
+	 * global, so another upstream answering the same id is not its
+	 * verdict. */
 	mutex_lock(&gdata->share_lock);
 	HASH_FIND_I64(gdata->shares, &id, share);
+	if (share && (share->proxyid != proxi->id || share->subproxyid != proxi->subid))
+		share = NULL;
 	if (share)
 		HASH_DEL(gdata->shares, share);
 	mutex_unlock(&gdata->share_lock);
@@ -2584,7 +2836,7 @@ static int parse_share(gdata_t *gdata, proxy_instance_t *proxi, const char *buf)
 	account_shares(proxi, share->diff, result);
 	LOGINFO("Proxy %d:%d share result %s from client %"PRId64, proxi->id, proxi->subid,
 		buf, share->client_id);
-	free(share);
+	settle_share(share, result, result ? NULL : uerror);
 out:
 	if (doc)
 		yyjson_doc_free(doc);
@@ -2598,6 +2850,7 @@ struct cs_msg {
 	char *buf;
 	int len;
 	int ofs;
+	int64_t share_id; /* PPS Mais Brasil: the share this sends, -1 if none */
 };
 
 /* Sends all messages in the queue ready to be dispatched, leaving those that
@@ -2622,6 +2875,8 @@ static void send_json_msgq(gdata_t *gdata, cs_msg_t **csmsgq)
 				LOGDEBUG("Dropping send message to dead proxy %d:%d in send_json_msgq",
 					 proxy->id, proxy->subid);
 				csmsg->len = 0;
+				if (csmsg->share_id >= 0)
+					drop_share(gdata, csmsg->share_id, "dropped: upstream connection lost");
 				break;
 			}
 			proxy->sending = csmsg;
@@ -2636,6 +2891,8 @@ static void send_json_msgq(gdata_t *gdata, cs_msg_t **csmsgq)
 				csmsg->len = 0;
 				LOGNOTICE("Proxy %d:%d %s failed to send msg in send_json_msgq, dropping",
 					  proxy->id, proxy->subid, proxy->url);
+				if (csmsg->share_id >= 0)
+					drop_share(gdata, csmsg->share_id, "dropped: upstream connection lost");
 				drop = true;
 				break;
 			}
@@ -2655,7 +2912,8 @@ static void send_json_msgq(gdata_t *gdata, cs_msg_t **csmsgq)
 	}
 }
 
-static void add_yyjson_msgq(cs_msg_t **csmsgq, proxy_instance_t *proxy, yyjson_mut_doc *doc)
+static void add_yyjson_msgq(gdata_t *gdata, cs_msg_t **csmsgq, proxy_instance_t *proxy,
+			    yyjson_mut_doc *doc, const int64_t share_id)
 {
 	cs_msg_t *csmsg = ckzalloc(sizeof(cs_msg_t));
 	size_t len = 0;
@@ -2665,10 +2923,13 @@ static void add_yyjson_msgq(cs_msg_t **csmsgq, proxy_instance_t *proxy, yyjson_m
 	if (unlikely(!csmsg->buf)) {
 		LOGWARNING("Failed to create json dump in add_yyjson_msgq");
 		free(csmsg);
+		if (share_id >= 0)
+			drop_share(gdata, share_id, "dropped: internal error");
 		return;
 	}
 	csmsg->len = len;
 	csmsg->proxy = proxy;
+	csmsg->share_id = share_id;
 	DL_APPEND(*csmsgq, csmsg);
 }
 
@@ -2678,6 +2939,7 @@ static void *proxy_send(void __maybe_unused *arg)
 	gdata_t *gdata = ckpool.gdata;
 	stratum_msg_t *msg = NULL;
 	cs_msg_t *csmsgq = NULL;
+	time_t last_aged = 0;
 
 	rename_proc("proxysend");
 
@@ -2713,7 +2975,15 @@ static void *proxy_send(void __maybe_unused *arg)
 		mutex_unlock(&gdata->psend_lock);
 
 		if (!msg) {
+			time_t now = time(NULL);
+
 			send_json_msgq(gdata, &csmsgq);
+			/* PPS Mais Brasil: time out unanswered shares even
+			 * while no new ones arrive (C5 "timeout") */
+			if (now != last_aged) {
+				last_aged = now;
+				age_shares(gdata, now);
+			}
 			continue;
 		}
 
@@ -2735,16 +3005,25 @@ static void *proxy_send(void __maybe_unused *arg)
 			continue;
 		}
 		yyjson_mut_obj_get_int64(&share_id, sroot, "id");
+		/* PPS Mais Brasil: a share that already has its verdict (timed
+		 * out, or its upstream reconnected while it waited here) is not
+		 * sent after all, so "dropped" stays true. */
+		if (unlikely(!share_pending(gdata, share_id))) {
+			LOGINFO("Proxysend skipping share %"PRId64" already settled", share_id);
+			continue;
+		}
 		proxy = proxy_by_id(gdata, proxyid);
 		if (unlikely(!proxy)) {
 			LOGWARNING("Proxysend for got message for non-existent proxy %d",
 				   proxyid);
+			drop_share(gdata, share_id, "dropped: upstream gone");
 			continue;
 		}
 		subproxy = subproxy_by_id(proxy, subid);
 		if (unlikely(!subproxy)) {
 			LOGWARNING("Proxysend for got message for non-existent subproxy %d:%d",
 				   proxyid, subid);
+			drop_share(gdata, share_id, "dropped: upstream gone");
 			continue;
 		}
 
@@ -2761,6 +3040,7 @@ static void *proxy_send(void __maybe_unused *arg)
 			LOGNOTICE("Proxy %d:%s failed to find matching jobid in proxysend",
 				  subproxy->id, subproxy->url);
 			yyjson_mut_doc_free(doc);
+			drop_share(gdata, share_id, "dropped: job aged out");
 			continue;
 		}
 
@@ -2774,7 +3054,12 @@ static void *proxy_send(void __maybe_unused *arg)
 		yyjson_mut_doc_set_root(doc, root);
 		{
 			/* BIP310: forward the miner's rolled version bits as the
-			 * sixth submit parameter when the upstream granted them. */
+			 * sixth submit parameter when the upstream granted them.
+			 * PPS Mais Brasil: fail closed. Bits the upstream did not
+			 * grant (or a version rolling it never granted) would only
+			 * be rejected there, and sending the share without them
+			 * hashes to something else, so it is dropped here with
+			 * its verdict instead of being sent. */
 			uint32_t vbits = 0;
 
 			yyjson_mut_obj_get_uint32(&vbits, sroot, "version_mask");
@@ -2783,14 +3068,19 @@ static void *proxy_send(void __maybe_unused *arg)
 
 				snprintf(vhex, sizeof(vhex), "%08x", vbits);
 				yyjson_mut_arr_add_strcpy(doc, yyjson_mut_obj_get(root, "params"), vhex);
-			} else if (vbits && !subproxy->vr_warned) {
-				subproxy->vr_warned = true;
-				LOGWARNING("Proxy %d:%d %s share with version bits %08x but upstream %s: it will likely be rejected",
-					   subproxy->id, subproxy->subid, subproxy->url, vbits,
-					   subproxy->version_rolling ? "mask does not cover them" : "has no version rolling");
+			} else if (vbits) {
+				if (!subproxy->vr_warned) {
+					subproxy->vr_warned = true;
+					LOGWARNING("Proxy %d:%d %s share with version bits %08x but upstream %s: dropping it",
+						   subproxy->id, subproxy->subid, subproxy->url, vbits,
+						   subproxy->version_rolling ? "mask does not cover them" : "has no version rolling");
+				}
+				yyjson_mut_doc_free(doc);
+				drop_share(gdata, share_id, "dropped: version bits outside upstream mask");
+				continue;
 			}
 		}
-		add_yyjson_msgq(&csmsgq, subproxy, doc);
+		add_yyjson_msgq(gdata, &csmsgq, subproxy, doc, share_id);
 		send_json_msgq(gdata, &csmsgq);
 	}
 	return NULL;
@@ -4832,6 +5122,11 @@ static bool proxy_alive(proxy_instance_t *proxi, connsock_t *cs,
 		ret = true;
 		goto out;
 	}
+	/* PPS Mais Brasil (C5): shares still waiting on a previous connection
+	 * of this upstream are never answered on the new one, and its new
+	 * subscription invalidates their jobs. */
+	if (ckpool.proxy)
+		drop_proxy_shares(ckpool.gdata, proxi->id, proxi->subid, "dropped: upstream re-subscribe");
 	if (!extract_sockaddr(proxi->url, &cs->url, &cs->port)) {
 		LOGWARNING("Failed to extract address from %s", proxi->url);
 		goto out;
@@ -4906,7 +5201,7 @@ static bool proxy_alive(proxy_instance_t *proxi, connsock_t *cs,
 	if (!auth_stratum(cs, proxi)) {
 		if (!pinging) {
 			LOGWARNING("Failed initial authorise to %s:%s with %s:%s !",
-				   cs->url, cs->port, proxi->auth, proxi->pass);
+				   cs->url, cs->port, proxi->auth, mask_secret(proxi->pass));
 		}
 		parent->auth_status = STATUS_FAIL;
 		proxy_backoff(parent);
@@ -5149,7 +5444,6 @@ static void *proxy_recv(void *arg)
 
 	while (42) {
 		bool message = false, hup = false;
-		share_msg_t *share, *tmpshare;
 		/* Initialised: the timeout/error branch below reaches the drain
 		 * loop's read_socket_line without otherwise setting it, and a
 		 * HUP arriving without EPOLLIN skips the assignment at EPOLLIN
@@ -5183,15 +5477,9 @@ static void *proxy_recv(void *arg)
 		/* Age old notifications older than 10 mins old */
 		age_notifies(gdata, now);
 
-		/* Similary with shares older than 2 mins without response */
-		mutex_lock(&gdata->share_lock);
-		HASH_ITER(hh, gdata->shares, share, tmpshare) {
-			if (share->submit_time < now - 120) {
-				HASH_DEL(gdata->shares, share);
-				free(share);
-			}
-		}
-		mutex_unlock(&gdata->share_lock);
+		/* Similary with shares older than 2 mins without response,
+		 * which get the verdict "timeout" */
+		age_shares(gdata, now);
 
 		cs = NULL;
 		/* If we don't get an update within 10 minutes the upstream pool
@@ -5341,7 +5629,6 @@ static void *userproxy_recv(void __maybe_unused *arg)
 	while (42) {
 		proxy_instance_t *proxy, *tmpproxy;
 		bool message = false, hup = false;
-		share_msg_t *share, *tmpshare;
 		connsock_t *cs;
 		float timeout;
 		time_t now;
@@ -5373,15 +5660,9 @@ static void *userproxy_recv(void __maybe_unused *arg)
 
 		age_notifies(gdata, now);
 
-		/* Similary with shares older than 2 mins without response */
-		mutex_lock(&gdata->share_lock);
-		HASH_ITER(hh, gdata->shares, share, tmpshare) {
-			if (share->submit_time < now - 120) {
-				HASH_DEL(gdata->shares, share);
-				free(share);
-			}
-		}
-		mutex_unlock(&gdata->share_lock);
+		/* Similary with shares older than 2 mins without response,
+		 * which get the verdict "timeout" */
+		age_shares(gdata, now);
 
 		cs = &proxy->cs;
 
@@ -6112,7 +6393,13 @@ retry:
 	} while (!umsg);
 
 	buf = umsg->buf;
-	LOGDEBUG("Proxy received request: %s", buf);
+	if (ckpool.loglevel >= LOG_DEBUG) {
+		/* addproxy and friends carry the upstream password */
+		char *masked = mask_json_secrets(buf);
+
+		LOGDEBUG("Proxy received request: %s", masked ? masked : "");
+		free(masked);
+	}
 	if (cmdmatch(buf, "stats")) {
 		send_stats(gdata, umsg->sockd);
 	} else if (cmdmatch(buf, "list")) {

@@ -41,6 +41,9 @@ enum drop_reason {
 	DR_DROPALL,
 	DR_MINING_TERM,
 	DR_SMSG_ERR,
+	DR_RECVQ_LIMIT,		/* PPS Mais Brasil: too many messages queued */
+	DR_IP_LIMIT,		/* PPS Mais Brasil: maxclientsperip reached */
+	DR_USER_REVOKED,	/* PPS Mais Brasil: username left the userlist */
 	DR_MAX
 };
 
@@ -72,7 +75,10 @@ static inline const char *drop_reason_str(int r)
 		"reconnect_ignored",
 		"dropall",
 		"mining_term",
-		"smsg_err"
+		"smsg_err",
+		"recvq_limit",
+		"ip_limit",
+		"user_revoked"
 	};
 
 	if (r < 0 || r >= DR_MAX)

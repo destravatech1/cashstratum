@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "ckpool.h"
+#include "logmask.h"
 #include "libckpool.h"
 #include "generator.h"
 #include "stratifier.h"
@@ -974,7 +975,11 @@ bool _send_yyjson_msg(connsock_t *cs, yyjson_mut_doc *doc, const char *file, con
 		LOGWARNING("Empty yyjson write in send_yyjson_msg from %s %s:%d", file, func, line);
 		goto out;
 	}
-	LOGDEBUG("Sending json msg: %s", s);
+	/* PPS Mais Brasil: mining.authorize carries the upstream password */
+	if (strstr(s, "\"mining.authorize\""))
+		LOGDEBUG("Sending json msg: mining.authorize (params not logged)");
+	else
+		LOGDEBUG("Sending json msg: %s", s);
 	sent = write_socket(cs->fd, s, len);
 	if (sent != (int)len) {
 		LOGNOTICE("Failed to send %d bytes sent %d in send_yyjson_msg", (int)len, sent);
@@ -1203,7 +1208,8 @@ bool yyjson_obj_get_string(char **store, yyjson_val *val, const char *res)
 		return false;
 	}
 	*store = strdup(yyjson_get_str(entry));
-	LOGDEBUG("Json found entry %s: %s", res, *store);
+	/* PPS Mais Brasil: never log a password (proxy "pass", btcd "pass") */
+	LOGDEBUG("Json found entry %s: %s", res, strstr(res, "pass") ? mask_secret(*store) : *store);
 	return true;
 }
 
@@ -1307,7 +1313,8 @@ bool yyjson_mut_obj_get_string(char **store, yyjson_mut_val *val, const char *re
 		return false;
 	}
 	*store = strdup(yyjson_mut_get_str(entry));
-	LOGDEBUG("Json found entry %s: %s", res, *store);
+	/* PPS Mais Brasil: never log a password (proxy "pass", btcd "pass") */
+	LOGDEBUG("Json found entry %s: %s", res, strstr(res, "pass") ? mask_secret(*store) : *store);
 	return true;
 }
 
@@ -1970,6 +1977,13 @@ static void parse_config(void)
 		LOGNOTICE("Username allowlist enabled: %s (unknown usernames are refused)", ckpool.userlist);
 	yyjson_obj_get_int(&ckpool.maxclients, json_conf, "maxclients");
 	yyjson_obj_get_int64(&ckpool.maxsendqueue, json_conf, "maxsendqueue");
+	yyjson_obj_get_int(&ckpool.maxclientsperip, json_conf, "maxclientsperip");
+	if (ckpool.maxclientsperip < 0)
+		ckpool.maxclientsperip = 0;
+	ckpool.maxrecvqueue = 1000;
+	yyjson_obj_get_int(&ckpool.maxrecvqueue, json_conf, "maxrecvqueue");
+	if (ckpool.maxrecvqueue < 0)
+		ckpool.maxrecvqueue = 0;
 	yyjson_obj_get_int(&ckpool.maxusers, json_conf, "maxusers");
 	yyjson_obj_get_int(&ckpool.maxsubclients, json_conf, "maxsubclients");
 	yyjson_obj_get_bool(&ckpool.reconnect, json_conf, "reconnect");
@@ -2212,6 +2226,8 @@ static void report_config(void)
 	/* Resolved against the open file limit after this point, 0 = automatic. */
 	printf("maxclients = %d\n", ckpool.maxclients);
 	printf("maxsendqueue = %"PRId64"\n", ckpool.maxsendqueue);
+	printf("maxclientsperip = %d\n", ckpool.maxclientsperip);
+	printf("maxrecvqueue = %d\n", ckpool.maxrecvqueue);
 	printf("maxusers = %d\n", ckpool.maxusers);
 	printf("maxsubclients = %d\n", ckpool.maxsubclients);
 	printf("reconnect = %s\n", ckpool.reconnect ? "true" : "false");

@@ -2,9 +2,11 @@ AM_CPPFLAGS = -I$(top_srcdir)/src -I$(top_builddir)
 LDADD = $(top_builddir)/src/libckpool.a
 
 check_PROGRAMS = sha256 cashaddr addrclassify cbfinal cbscriptsig merklebranch nodecompat reject_stats \
-	password_diff v1_hostile base64 proxy_notify version_mask printable proxy_username
+	password_diff v1_hostile base64 proxy_notify version_mask printable proxy_username \
+	upstream_verdict upstream_verdict_line
 TESTS = sha256 cashaddr addrclassify cbfinal cbscriptsig merklebranch nodecompat reject_stats \
-	password_diff v1_hostile base64 proxy_notify version_mask printable proxy_username
+	password_diff v1_hostile base64 proxy_notify version_mask printable proxy_username \
+	upstream_verdict upstream_verdict_line
 
 # A config test (-T) refuses an unsafe existing socket directory, as a real
 # start does, and creates nothing.
@@ -45,6 +47,20 @@ password_diff_SOURCES = password_diff.c
 password_diff_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
 password_diff_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
 password_diff_LDFLAGS = -Wl,--gc-sections
+
+# PPS Mais Brasil, upstream verdict per share (contract C5): the generator
+# side (answers, drops, timeouts, set_version_mask, secret masking) includes
+# src/generator.c like proxy_notify; the stratifier side (the sharelog line,
+# users/ ushares and urejected, revocation, receive queue bound) includes
+# src/stratifier.c like v1_hostile.
+upstream_verdict_SOURCES = upstream_verdict.c $(top_srcdir)/src/yyjson.c $(top_srcdir)/src/yyjson_util.c
+upstream_verdict_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+upstream_verdict_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+upstream_verdict_LDFLAGS = -Wl,--gc-sections
+upstream_verdict_line_SOURCES = upstream_verdict_line.c $(top_srcdir)/src/yyjson.c $(top_srcdir)/src/yyjson_util.c
+upstream_verdict_line_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+upstream_verdict_line_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+upstream_verdict_line_LDFLAGS = -Wl,--gc-sections
 
 # Proxy-mode username folding (includes src/stratifier.c like password_diff).
 proxy_username_SOURCES = proxy_username.c

@@ -527,12 +527,31 @@ static void test_rental_below_upstream_dropped(void)
 	stratum_instance_t client;
 	worker_instance_t worker;
 	user_instance_t user;
+	proxy_t proxy = {0};
 	sdata_t sdata;
 	workbase_t wb;
 
 	ckpool.proxy = true;
+	proxy.diff_known = true;
+
+	/* Right after a (re)subscribe the proxy diff is only the startdiff
+	 * placeholder: the floor must not act on it (P-08). */
+	setup_client(&client, &sdata, &wb, &worker, &user);
+	client.proxy = &proxy;
+	proxy.diff_known = false;
+	client.id = 41;
+	client.rental_diff = true;
+	client.diff = client.old_diff = client.suggest_diff = 500000;
+	client.base_suggest_diff = 500000;
+	client.pinned_diff = true; /* keep vardiff out of this case */
+	wb.diff = 8; /* startdiff placeholder */
+	queued_msgs = 0;
+	add_submit(&client, 500000, true, true);
+	assert(queued_msgs == 0);
+	proxy.diff_known = true;
 
 	setup_client(&client, &sdata, &wb, &worker, &user);
+	client.proxy = &proxy;
 	client.id = 42;
 	client.rental_diff = true;
 	client.diff = client.old_diff = client.suggest_diff = 500000;
@@ -546,6 +565,7 @@ static void test_rental_below_upstream_dropped(void)
 	assert(client.diff == 500000);
 
 	setup_client(&client, &sdata, &wb, &worker, &user);
+	client.proxy = &proxy;
 	client.id = 43;
 	client.rental_diff = true;
 	client.diff = client.old_diff = client.suggest_diff = 500000;
@@ -557,6 +577,52 @@ static void test_rental_below_upstream_dropped(void)
 	assert(queued_msgs == 0);
 
 	ckpool.proxy = false;
+}
+
+/* PPS Mais Brasil (I-13): at authorisation a client is never left above the
+ * upstream diff (a d= pin, the highdiff floor), except a rental, which keeps
+ * its floor; and nothing happens before the upstream sent its diff. */
+static void test_authorise_clamped_to_upstream(void)
+{
+	stratum_instance_t client = {0};
+	proxy_t proxy = {0};
+
+	ckpool.proxy = true;
+	strcpy(client.identity, "7");
+	client.proxy = &proxy;
+	proxy.diff = 4096;
+	proxy.diff_known = true;
+
+	client.diff = client.old_diff = ckpool.startdiff;
+	assert(!reauth(&client, "d=1M"));
+	assert(client.pinned_diff && client.diff == 1000000);
+	assert(clamp_to_upstream_diff(&client));
+	assert(client.diff == 4096 && client.pinned_diff);
+
+	/* Below the upstream diff: untouched */
+	client.diff = client.old_diff = 512;
+	assert(!clamp_to_upstream_diff(&client));
+	assert(client.diff == 512);
+
+	/* Upstream diff not known yet (startdiff placeholder): untouched */
+	proxy.diff_known = false;
+	client.diff = client.old_diff = 65536;
+	clamp_to_upstream_diff(&client);
+	assert(client.diff == 65536);
+	proxy.diff_known = true;
+
+	/* A rental keeps its floor */
+	client.rental_diff = true;
+	client.diff = client.old_diff = 500000;
+	clamp_to_upstream_diff(&client);
+	assert(client.diff == 500000);
+	client.rental_diff = false;
+
+	/* Not in proxy mode: untouched */
+	ckpool.proxy = false;
+	client.diff = client.old_diff = 65536;
+	clamp_to_upstream_diff(&client);
+	assert(client.diff == 65536);
 }
 
 int main(void)
@@ -579,6 +645,7 @@ int main(void)
 	test_reauth_unpinned_untouched();
 	test_repin_logs_suggest_again();
 	test_rental_below_upstream_dropped();
+	test_authorise_clamped_to_upstream();
 	puts("password_diff: all OK");
 	return 0;
 }
