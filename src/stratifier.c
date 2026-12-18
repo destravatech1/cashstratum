@@ -10009,8 +10009,11 @@ static yyjson_mut_doc *upstream_verdict_doc(const upstream_share_t *us, const bo
 /* PPS Mais Brasil (C5, C6): the upstream verdict of one locally accepted
  * share, from the generator (answer, drop or timeout) or from parse_submit
  * (accepted below the upstream diff, so never forwarded). Appends the
- * verdict line to the share's sharelog and adds its diff to ushares or
- * urejected of the user and worker. Called exactly once per locally accepted
+ * verdict line to the share's sharelog and, for a forwarded share only,
+ * adds its diff (the upstream diff it was sent against) to ushares or
+ * urejected of the user and worker. A miner at diff c below the upstream
+ * diff w forwards a share with probability c/w, each worth w, so the
+ * expected credit is unchanged. Called exactly once per locally accepted
  * proxied share, from any thread, with no stratifier lock held. */
 void stratifier_upstream_verdict(const upstream_share_t *us, const bool result, const char *uerror)
 {
@@ -10048,6 +10051,9 @@ void stratifier_upstream_verdict(const upstream_share_t *us, const bool result, 
 
 	/* Same units as user->shares, which adds the credited diff to an
 	 * int64_t share by share */
+	/* Never sent: no buyer verdict, nothing to count */
+	if (!us->forwarded)
+		return;
 	credit = us->diff;
 	user = us->username ? find_user(sdata, us->username) : NULL;
 	if (unlikely(!user))
@@ -10483,8 +10489,9 @@ out_nowb:
 	 * share line is written, so its verdict line (C5) always follows it,
 	 * and a locally accepted share carries what that line needs. One
 	 * accepted below the upstream diff is not forwarded (the upstream
-	 * would not take it) and gets its verdict now: credited, as the
-	 * upstream credits the forwarded ones at its higher diff. */
+	 * would not take it) and gets its verdict now, marked
+	 * forwarded:false: statistics only, never credited (a miner could
+	 * otherwise withhold exactly the shares that reach the buyer). */
 	if (proxy_wb && (submit || result)) {
 		upstream_share_t us = {}, *usp = NULL;
 
@@ -10496,7 +10503,11 @@ out_nowb:
 			us.logfile = ckpool.logshares ? fname : NULL;
 			us.proxyid = client->proxyid;
 			us.subproxyid = client->subproxyid;
-			us.diff = cdiff;
+			/* A forwarded share is worth what the upstream credits
+			 * it: its job's upstream diff (wdiff), whatever the
+			 * verdict. One never sent keeps the credited diff and
+			 * is statistics only. */
+			us.diff = submit ? wdiff : cdiff;
 			us.forwarded = submit;
 			usp = &us;
 		}
@@ -13803,7 +13814,7 @@ void *stratifier(void *arg)
 	sdata->ssend_shards = threads;
 	sdata->ssends = ckalloc(sizeof(ckmsgq_t *) * threads);
 	for (shard = 0; shard < threads; shard++) {
-		char qname[16];
+		char qname[24];
 
 		snprintf(qname, sizeof(qname), "ssender%x", shard);
 		sdata->ssends[shard] = create_ckmsgq(qname, &ssend_process);
@@ -13815,7 +13826,7 @@ void *stratifier(void *arg)
 	srecv_pending_init(threads);
 	sdata->srecvs = ckalloc(sizeof(ckmsgq_t *) * threads);
 	for (shard = 0; shard < threads; shard++) {
-		char qname[16];
+		char qname[24];
 
 		snprintf(qname, sizeof(qname), "sreceiver%x", shard);
 		sdata->srecvs[shard] = create_ckmsgq(qname, &srecv_process);

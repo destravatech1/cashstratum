@@ -146,16 +146,24 @@ static void test_verdict_line(void)
 	free(buf);
 	unlink(path);
 
-	/* C6: diff of the true verdicts and of the false ones, in shares units */
-	assert(user->ushares == 4096 + 1024 && user->urejected == 2 * 4096);
-	assert(worker->ushares == 4096 + 1024 && worker->urejected == 2 * 4096);
+	/* C6: diff of the forwarded true verdicts and of the forwarded false
+	 * ones, in shares units. The share never forwarded counts nowhere. */
+	assert(user->ushares == 4096 && user->urejected == 2 * 4096);
+	assert(worker->ushares == 4096 && worker->urejected == 2 * 4096);
 	assert(user->shares == 3 * 4096 + 1024);
 
 	/* Without a sharelog the counters still move */
 	ckpool.logshares = false;
 	us.logfile = NULL;
+	us.forwarded = true;
+	us.diff = 4096;
 	stratifier_upstream_verdict(&us, false, "dropped: upstream dead");
-	assert(user->urejected == 2 * 4096 + 1024 && worker->urejected == 2 * 4096 + 1024);
+	assert(user->urejected == 3 * 4096 && worker->urejected == 3 * 4096);
+	/* Not forwarded: never counted */
+	us.forwarded = false;
+	us.diff = 1024;
+	stratifier_upstream_verdict(&us, true, NULL);
+	assert(user->ushares == 4096 && worker->ushares == 4096);
 
 	/* An unknown user (never authorised here) is ignored, not created */
 	us.username = "ninguem";
@@ -181,11 +189,42 @@ static void test_verdict_line(void)
 		yyjson_mut_arr_append(arr, wval);
 		s = yyjson_mut_write(doc, 0, NULL);
 		printf("users/ fields: %s\n", s);
-		assert(strstr(s, "\"ushares\":5120,\"urejected\":9216,\"worker\""));
-		assert(strstr(s, "\"shares\":13312,\"ushares\":5120,\"urejected\":9216}"));
+		assert(strstr(s, "\"ushares\":4096,\"urejected\":12288,\"worker\""));
+		assert(strstr(s, "\"shares\":13312,\"ushares\":4096,\"urejected\":12288}"));
 		free(s);
 		yyjson_mut_doc_free(doc);
 	}
+}
+
+/* A miner at diff c = 1024 below the upstream diff w = 4096 forwards about
+ * c/w of its shares; ushares counts only those, each at w: 64 local shares
+ * with every 4th forwarded give 16 * 4096, the same as 64 * 1024. */
+static void test_forwarded_only_credit(void)
+{
+	upstream_share_t us = {};
+	worker_instance_t *worker;
+	user_instance_t *user;
+	bool n1 = false, n2 = false;
+	int i;
+
+	user = get_create_user(&sdata, "ana", &n1);
+	worker = get_create_worker(&sdata, user, "ana.s9", &n2);
+	ckpool.logshares = false;
+	snprintf(us.hash, sizeof(us.hash), "%s", HASH1);
+	us.username = "ana";
+	us.workername = "ana.s9";
+	for (i = 0; i < 64; i++) {
+		us.forwarded = (i % 4 == 0);
+		us.diff = us.forwarded ? 4096 : 1024;
+		stratifier_upstream_verdict(&us, true, NULL);
+	}
+	assert(user->ushares == 16 * 4096 && user->ushares == 64 * 1024);
+	assert(worker->ushares == 16 * 4096 && !user->urejected);
+	/* A forwarded refusal is debited at w, not at c */
+	us.forwarded = true;
+	us.diff = 4096;
+	stratifier_upstream_verdict(&us, false, "Low difficulty share");
+	assert(user->urejected == 4096 && worker->urejected == 4096);
 }
 
 static void test_client_vr_mask(void)
@@ -310,6 +349,7 @@ int main(void)
 	cklock_init(&sdata.instance_lock);
 	ckpool.sdata = &sdata;
 	test_verdict_line();
+	test_forwarded_only_credit();
 	test_client_vr_mask();
 	test_userlist_revocation();
 	test_recv_queue_bound();

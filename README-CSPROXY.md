@@ -22,8 +22,16 @@ below applies to proxy mode (`-p`); `-L` (log shares) is needed for the sharelog
 
 For every share the proxy **accepts locally**, exactly one extra JSON line is appended to
 the same `.sharelog` file as the share line, once the upstream's verdict is known. The
-share line itself keeps every field it had; its `diff` is now the credited difficulty
-(see below).
+share line itself keeps every field it had; its `diff` is now `min(client difficulty,
+upstream difficulty)` (see below).
+
+Only shares **forwarded** to the upstream are worth credit, and they are worth the
+upstream difficulty they were sent against: in their verdict line `diff` is that upstream
+(job) difficulty, whatever the verdict (accepted, rejected, dropped or timed out). A miner
+at difficulty `c` below the upstream difficulty `w` forwards a fraction `c/w` of its shares,
+each worth `w`, so its expected credit is the same as crediting every share at `c`, but it
+can no longer keep the shares that would reach the buyer and be paid for the rest, and an
+upstream rejection is debited at `w`.
 
 ```json
 {"type":"upstream","hash":"<64 hex, as in the share line>","username":"joao","workername":"joao.rig1","proxyid":0,"subproxyid":3,"diff":4096.0,"createdate":"<createdate of the share line>","uresult":true,"uerror":null,"udate":"<sec,nsec>","forwarded":true}
@@ -39,16 +47,18 @@ share line itself keeps every field it had; its `diff` is now the credited diffi
 - `uresult:false`, `"uerror":"timeout"`: no answer within 120 seconds.
 - `forwarded:false` (field appended after the contract's fields): the share met the client's
   difficulty but not the upstream's, so it was never sent (the upstream would not take it).
-  Its verdict is written at once with `uresult:true`: the upstream pays for this work through
-  the forwarded shares at its higher difficulty.
+  Its line is written at once with `uresult:true` and `diff` = the client's credited
+  difficulty, **for statistics only: it must not be credited**, and it is not counted in
+  `ushares`/`urejected`. Every other line has `forwarded:true`.
 - A share rejected locally gets no verdict line. A stale share that is forwarded on the
   chance the upstream still takes it was rejected locally, so it gets none either.
 - With an SV2 upstream (not used by this pool) answers are not matched per share; the verdict
   is written as sent: `uresult:true`, `"uerror":"sv2: not tracked per share"`.
 
 `users/<username>` gets two counters per user and per worker, appended after all existing
-fields, in the same units as `shares`: `ushares` (sum of the `diff` of `true` verdicts) and
-`urejected` (sum of the `false` ones). They survive a restart like `shares`.
+fields, in the same units as `shares`: `ushares` (sum of the `diff`, the upstream
+difficulty, of `true` verdicts of forwarded shares) and `urejected` (the same for `false`
+ones). Shares never forwarded count in neither. They survive a restart like `shares`.
 
 ### Credited difficulty (I-13)
 
