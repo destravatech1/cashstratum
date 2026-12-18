@@ -117,6 +117,22 @@ static void canon(const char *in, const char *want)
 	}
 }
 
+/* A miner that authorised with capitals submits with the same capitals; the
+ * folded client->workername must still match it. */
+static void submit_match(const char *authorised, const char *submitted, bool want)
+{
+	stratum_instance_t client = {0};
+	char buf[128];
+
+	snprintf(buf, sizeof(buf), "%s", authorised);
+	proxy_fold_username(buf);
+	client.workername = buf;
+	if (submit_worker_matches(&client, submitted) != want) {
+		fprintf(stderr, "submit_match(%s, %s) != %d\n", authorised, submitted, want);
+		abort();
+	}
+}
+
 int main(void)
 {
 	/* Proxy mode: username lowercased, rig name kept as sent. */
@@ -128,10 +144,17 @@ int main(void)
 	fold("", "");
 	canon("JOAO", "joao");
 	canon("Joao", "joao");
+	submit_match("JOAO.Rig1", "JOAO.Rig1", true);
+	submit_match("JOAO.Rig1", "joao.Rig1", true);
+	submit_match("joao.Rig1", "Joao.Rig1", true);
+	submit_match("JOAO.Rig1", "joao.rig1", false);
+	submit_match("JOAO.Rig1", "maria.Rig1", false);
 
 	/* Not proxy mode: untouched (Base58 stays case-significant). */
 	ckpool.proxy = false;
 	fold("JOAO.Rig1", "JOAO.Rig1");
+	submit_match("JOAO.Rig1", "JOAO.Rig1", true);
+	submit_match("JOAO.Rig1", "joao.Rig1", false);
 	puts("proxy_username: all OK");
 	return 0;
 }

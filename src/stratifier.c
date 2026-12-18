@@ -5130,6 +5130,21 @@ static void proxy_fold_username(char *workername)
 		*workername = tolower((unsigned char)*workername);
 }
 
+/* The workername in mining.submit must be the one authorised. In proxy mode
+ * client->workername holds the folded form (see parse_authorise()), so the
+ * submitted name is folded the same way before comparing: a miner that
+ * authorised as "JOAO.rig1" keeps submitting as "JOAO.rig1". */
+static bool submit_worker_matches(const stratum_instance_t *client, const char *workername)
+{
+	if (ckpool.proxy && workername) {
+		char *folded = strdupa(workername);
+
+		proxy_fold_username(folded);
+		return !safecmp(folded, client->workername);
+	}
+	return !safecmp(workername, client->workername);
+}
+
 static void canonicalise_username(const char *in, char *out, size_t outlen)
 {
 	bool addr_valid = false, script_unused = false, segwit_unused = false;
@@ -10219,7 +10234,7 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 			goto out;
 		}
 	}
-	if (safecmp(workername, client->workername)) {
+	if (!submit_worker_matches(client, workername)) {
 		err = SE_WORKER_MISMATCH;
 		goto out;
 	}
