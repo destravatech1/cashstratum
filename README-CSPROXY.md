@@ -12,3 +12,79 @@ The service invokes proxy mode with `-n csproxy`. Configuration and log location
 shown by the installer and its generated unit. Inspect a staged installation before
 activation, then use `systemctl status csproxy` and `journalctl -u csproxy` to verify it.
 See [engine modes](README-CS_MODES.md#proxy-mode) for the `proxy` configuration fields.
+
+## PPS Mais Brasil fork: upstream verdict, limits and fail-closed behaviour
+
+This fork runs as the pool's proxy in front of the buyers (upstream pools). Everything
+below applies to proxy mode (`-p`); `-L` (log shares) is needed for the sharelog lines.
+
+### Upstream verdict per share (contracts C5 and C6)
+
+For every share the proxy **accepts locally**, exactly one extra JSON line is appended to
+the same `.sharelog` file as the share line, once the upstream's verdict is known. The
+share line itself keeps every field it had; its `diff` is now the credited difficulty
+(see below).
+
+```json
+{"type":"upstream","hash":"<64 hex, as in the share line>","username":"joao","workername":"joao.rig1","proxyid":0,"subproxyid":3,"diff":4096.0,"createdate":"<createdate of the share line>","uresult":true,"uerror":null,"udate":"<sec,nsec>","forwarded":true}
+```
+
+- `uresult:true`: the upstream accepted the share.
+- `uresult:false` with the upstream's text in `uerror` (for example `"Low difficulty share"`):
+  the upstream rejected it.
+- `uresult:false`, `"uerror":"dropped: <reason>"`: never sent, or its answer can no longer
+  come. Reasons: `upstream gone`, `upstream dead`, `upstream connection lost`,
+  `upstream re-subscribe`, `job aged out`, `version bits outside upstream mask`,
+  `internal error`.
+- `uresult:false`, `"uerror":"timeout"`: no answer within 120 seconds.
+- `forwarded:false` (field appended after the contract's fields): the share met the client's
+  difficulty but not the upstream's, so it was never sent (the upstream would not take it).
+  Its verdict is written at once with `uresult:true`: the upstream pays for this work through
+  the forwarded shares at its higher difficulty.
+- A share rejected locally gets no verdict line. A stale share that is forwarded on the
+  chance the upstream still takes it was rejected locally, so it gets none either.
+- With an SV2 upstream (not used by this pool) answers are not matched per share; the verdict
+  is written as sent: `uresult:true`, `"uerror":"sv2: not tracked per share"`.
+
+`users/<username>` gets two counters per user and per worker, appended after all existing
+fields, in the same units as `shares`: `ushares` (sum of the `diff` of `true` verdicts) and
+`urejected` (sum of the `false` ones). They survive a restart like `shares`.
+
+### Credited difficulty (I-13)
+
+A share is credited at `min(client difficulty, upstream difficulty of its job)`, in the share
+line's `diff`, in `shares`, and in the verdict line. A client is never left above the
+upstream difficulty: at authorisation (once the upstream has sent its difficulty) and
+whenever the upstream difficulty drops, with the usual job-id handover. Rentals
+(`useragent_diff`) keep their floor and are dropped when the upstream difficulty is below
+it, but only on a difficulty the upstream actually sent, not on the `startdiff` placeholder
+right after a (re)subscribe.
+
+### Fail-closed upstream work
+
+- Version rolling: miners are offered only the bits the upstream granted in
+  `mining.configure` (intersected with `version_mask` and with the miner's own mask). An
+  upstream that does not answer `mining.configure` grants none. `mining.set_version_mask`
+  from the upstream is honoured and passed on to the miners bound to it. Shares with bits
+  outside the granted mask are rejected locally, or dropped with their verdict if the mask
+  shrank on the way.
+- A new subscription on an existing upstream id invalidates every job of the old session at
+  once: shares on them are rejected as stale.
+- `ntime` may be rolled at most 600 seconds past the job (7000 outside proxy mode).
+- A stale share is forwarded once; replays of the same hash are not forwarded again.
+
+### Limits and the allowlist (I-25)
+
+| key | default | meaning |
+|---|---|---|
+| `maxrecvqueue` | `1000` | messages one client may have waiting in the receive queues; past it the client is dropped (`recvq_limit`). `0` disables. |
+| `maxclientsperip` | `0` (off) | concurrent connections from one source address; more are dropped (`ip_limit`). Only enable it when the proxy sees the miners' real addresses: behind a NAT, a farm or a userland port forwarder (Docker's `userland-proxy`) every miner shares one address. |
+| `maxclients` | automatic | total connections (existing key). |
+
+`userlist` changes are noticed by mtime to the nanosecond, size and inode. A username
+removed from a loaded, non-empty list loses its live sessions (`user_revoked`) at the next
+stats pass (about a minute), once the file has been unchanged for 5 seconds, so a list
+caught half written cannot drop everyone. A missing or empty list refuses new logins but
+never drops live sessions.
+
+Upstream passwords are not written to the log, at any level.
