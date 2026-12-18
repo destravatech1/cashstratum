@@ -7916,7 +7916,8 @@ static void apply_password_diff(stratum_instance_t *client, const char *pass)
  *
  * The file holds one allowed username per line (case-insensitive, blank lines
  * and lines starting with '#' ignored). A worker "eduardo.bitaxe1" is checked
- * by its username "eduardo", the part before the first '.'. The file is written
+ * by its username "eduardo", the part before the first '.' or '_' (the same
+ * cut generate_user() uses, so "joao_s19" is checked as "joao"). The file is written
  * by the pool's own panel and is reloaded when its mtime changes, checked at
  * most every USERLIST_RECHECK seconds, so a new username works within seconds
  * without restarting the proxy.
@@ -8003,7 +8004,10 @@ static bool userlist_allows(const char *workername)
 
 	if (!ckpool.userlist)
 		return true;
-	n = strcspn(workername, ".");
+	/* Same cut as generate_user() and proxy_fold_username(): the username
+	 * ends at the first '.' or '_'. Cutting only at '.' would let a
+	 * registered "joao_silva" in and credit it to user "joao". */
+	n = strcspn(workername, "._");
 	if (!n || n > USERLIST_MAXNAME)
 		return false;
 	memcpy(base, workername, n);
@@ -13738,7 +13742,7 @@ void *stratifier(void *arg)
 	sdata->srecv_shards = threads;
 	sdata->srecvs = ckalloc(sizeof(ckmsgq_t *) * threads);
 	for (shard = 0; shard < threads; shard++) {
-		char qname[16];
+		char qname[24];
 
 		snprintf(qname, sizeof(qname), "sreceiver%x", shard);
 		sdata->srecvs[shard] = create_ckmsgq(qname, &srecv_process);
