@@ -297,6 +297,10 @@ static void test_notify_eviction(gdata_t *gdata, proxy_instance_t *a, proxy_inst
 #define SUBSCRIBE_REPLY "{\"id\":0,\"result\":[[[\"mining.notify\",\"1\"]],\"a1b2c3d4\",4],\"error\":null}"
 #define CONFIGURE_GRANT(mask) \
 	"{\"id\":-1,\"result\":{\"version-rolling\":true,\"version-rolling.mask\":\"" mask "\"},\"error\":null}"
+/* PPS Mais Brasil: exactly what stratum.braiins.com:3333 answers our
+ * mining.configure (id -1) with: the id comes back null */
+#define BRAIINS_GRANT(mask) \
+	"{\"id\":null,\"result\":{\"version-rolling\":true,\"version-rolling.mask\":\"" mask "\"},\"error\":null}"
 
 static void test_configure_request(void)
 {
@@ -375,11 +379,23 @@ static void test_configure_grant(proxy_instance_t *proxi)
 	assert(answered(proxi, "{\"id\":-1,\"result\":{\"version-rolling\":true,\"version-rolling.mask\":536862720},\"error\":null}"));
 	assert(version_grant(proxi) == 0);
 
+	/* PPS Mais Brasil: Braiins answers with "id":null; still the answer */
+	assert(answered(proxi, BRAIINS_GRANT("1fffe000")));
+	assert(version_grant(proxi) == 0x1fffe000);
+	assert(!proxi->configure_unanswered);
+	/* So is an id-null refusal while nothing else is outstanding */
+	assert(answered(proxi, "{\"id\":null,\"result\":null,\"error\":[20,\"Unknown method\",null]}"));
+	assert(version_grant(proxi) == 0);
+	assert(answered(proxi, "{\"result\":{\"version-rolling\":false},\"error\":null}"));
+	assert(version_grant(proxi) == 0);
+
 	/* No answer in time, or the upstream hung up */
 	assert(configure(proxi, NULL) == CONFIGURE_SILENT);
 	assert(version_grant(proxi) == 0);
+	assert(proxi->configure_unanswered);
 	assert(configure(proxi, HANGUP) == CONFIGURE_LOST);
 	assert(version_grant(proxi) == 0);
+	assert(!proxi->configure_unanswered);
 
 	/* Other lines while waiting are kept for later, in order */
 	clear_sent();
@@ -432,13 +448,28 @@ static void test_configure_first(proxy_instance_t *proxi)
 	assert(sent_count == 1 && strstr(sent_upstream[0], "\"method\":\"mining.subscribe\""));
 	assert(version_grant(proxi) == 0);
 
-	/* A configure reply arriving after the wait isn't the subscribe reply */
+	/* A configure reply arriving after the wait isn't the subscribe reply.
+	 * PPS Mais Brasil: it still settles the grant, the stratifier hears it,
+	 * and the offer is not withdrawn */
 	ckpool.version_mask = LOCAL_MASK;
+	free(stratifier_vmask);
+	stratifier_vmask = NULL;
 	assert(subscribe_with(proxi, 3, NULL, CONFIGURE_GRANT("1fffe000"), SUBSCRIBE_REPLY));
 	assert(sent_count == 2);
-	assert(version_grant(proxi) == 0);
+	assert(version_grant(proxi) == 0x1fffe000);
 	assert(!proxi->recvd_lines);
-	assert(proxi->no_configure);
+	assert(!proxi->no_configure && !proxi->configure_unanswered);
+	assert(stratifier_vmask && strstr(stratifier_vmask, "\"version_mask\":536862720"));
+
+	/* The same with Braiins' id-null reply, late */
+	assert(subscribe_with(proxi, 3, NULL, BRAIINS_GRANT("00ffe000"), SUBSCRIBE_REPLY));
+	assert(version_grant(proxi) == 0x00ffe000);
+	assert(!proxi->no_configure);
+
+	/* Never answered at all: withdrawn */
+	assert(subscribe_with(proxi, 2, NULL, SUBSCRIBE_REPLY));
+	assert(version_grant(proxi) == 0);
+	assert(proxi->no_configure && proxi->configure_unanswered);
 
 	/* Having never answered, it isn't asked again */
 	set_version_grant(proxi, 0x1fffe000);
@@ -599,9 +630,33 @@ static void test_authorise(proxy_instance_t *proxi)
 	ckpool.version_mask = LOCAL_MASK;
 	/* A late configure reply is skipped; the authorise reply decides */
 	set_version_grant(proxi, 0);
+	proxi->configure_unanswered = false;
 	assert(authorise_with(proxi, CONFIGURE_GRANT("1fffe000"), granted));
 	assert(version_grant(proxi) == 0);
 	assert(!authorise_with(proxi, CONFIGURE_GRANT("1fffe000"), refused));
+
+	/* PPS Mais Brasil, the Braiins flow seen in production: the configure
+	 * wait ended unanswered, then the id-null configure reply is the first
+	 * line read in authorise. It settles the grant (relayed to the
+	 * stratifier) and the authorise reply after it decides. */
+	free(stratifier_vmask);
+	stratifier_vmask = NULL;
+	proxi->configure_unanswered = true;
+	proxi->no_configure = true;
+	assert(authorise_with(proxi, BRAIINS_GRANT("1fffe000"), granted));
+	assert(version_grant(proxi) == 0x1fffe000);
+	assert(!proxi->configure_unanswered && !proxi->no_configure);
+	assert(stratifier_vmask && strstr(stratifier_vmask, "\"version_mask\":536862720"));
+	/* A second one is only dropped, and never fails authorise */
+	set_version_grant(proxi, 0x00ffe000);
+	assert(authorise_with(proxi, BRAIINS_GRANT("1fffe000"), granted));
+	assert(version_grant(proxi) == 0x00ffe000);
+	/* An id-null refusal while unanswered is the answer, not the authorise */
+	proxi->configure_unanswered = true;
+	assert(authorise_with(proxi, "{\"id\":null,\"result\":null,\"error\":[20,\"Unknown method\",null]}",
+			      granted));
+	assert(version_grant(proxi) == 0);
+	set_version_grant(proxi, 0);
 	/* Even one shaped like a failure */
 	assert(authorise_with(proxi, "{\"id\":-1,\"result\":null,\"error\":[20,\"Unsupported\",null]}",
 			      granted));
@@ -661,6 +716,15 @@ static void test_set_version_mask(proxy_instance_t *proxi)
 	assert(version_grant(proxi) == 0x00ffe000);
 	/* Any other reply is still left to the share parser */
 	assert(!parse_method(proxi, "{\"id\":1,\"result\":true,\"error\":null}"));
+	/* PPS Mais Brasil: late on the receive path too */
+	proxi->configure_unanswered = true;
+	assert(parse_method(proxi, BRAIINS_GRANT("1fffe000")));
+	assert(version_grant(proxi) == 0x1fffe000 && !proxi->configure_unanswered);
+	/* Share results, even id-null ones, are never taken for it */
+	proxi->configure_unanswered = true;
+	assert(!parse_method(proxi, "{\"id\":null,\"result\":false,\"error\":null}"));
+	assert(proxi->configure_unanswered);
+	proxi->configure_unanswered = false;
 	clear_sent();
 }
 

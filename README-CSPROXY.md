@@ -75,7 +75,10 @@ right after a (re)subscribe.
 - Version rolling (upstream v1.11, BIP310): `mining.configure` is offered to the upstream
   before `mining.subscribe`; its grant (limited to `version_mask`) is what miners bound to it
   are offered, and before subscribe a miner is offered the grant common to every live
-  upstream. An upstream that does not answer grants none and is not asked again.
+  upstream. The answer is recognised by its id or by its shape (Braiins answers with
+  `"id":null`); one that arrives after the 5 s wait, during subscribe or authorise, still
+  sets the grant and is relayed to the miners. An upstream that never answers grants none
+  and is asked again on a reconnect an hour later.
   `mining.set_version_mask` from the upstream is relayed to the miners bound to it that
   negotiated version rolling. Granted bits go upstream as the sixth `mining.submit`
   parameter. Shares with bits outside the bound grant are rejected locally (never credited);

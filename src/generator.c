@@ -213,6 +213,9 @@ struct proxy_instance {
 	/* Consecutive connections lost while offering mining.configure, reset
 	 * once it is answered */
 	int configure_losses;
+	/* PPS Mais Brasil: mining.configure was offered on this connection and
+	 * not answered yet, so a late answer still settles the grant */
+	bool configure_unanswered;
 
 	/* Version bits this upstream lets shares roll, already limited to our
 	 * own version_mask. Zero when it refused, never answered or we never
@@ -888,15 +891,29 @@ static yyjson_mut_doc *configure_request(const uint32_t mask)
 			       "version-rolling.min-bit-count", min_bits);
 }
 
-/* Is this upstream message the reply to our mining.configure? */
-static bool configure_reply(yyjson_val *root)
+/* Is this upstream message the reply to our mining.configure?
+ *
+ * PPS Mais Brasil: not only by its id. Braiins (stratum.braiins.com) answers
+ * our id -1 with "id":null, so a reply is also taken as the configure answer
+ * when its result is an object carrying "version-rolling", a shape no
+ * subscribe (array), authorise or share (bool) reply has. unanswered: our
+ * offer is still waiting for its answer; then any id-less reply that isn't a
+ * subscribe (array) or authorise/share (bool) result is it too: an id-null
+ * refusal such as {"id":null,"result":null,"error":[...]}. */
+static bool configure_reply(yyjson_val *root, const bool unanswered)
 {
-	yyjson_val *id;
+	yyjson_val *id, *res;
 
 	if (!yyjson_is_obj(root) || yyjson_obj_get(root, "method"))
 		return false;
 	id = yyjson_obj_get(root, "id");
-	return yyjson_is_int(id) && yyjson_get_sint(id) == CONFIGURE_ID;
+	if (yyjson_is_int(id) && yyjson_get_sint(id) == CONFIGURE_ID)
+		return true;
+	res = yyjson_obj_get(root, "result");
+	if (yyjson_is_obj(res) && yyjson_obj_get(res, "version-rolling"))
+		return true;
+	return unanswered && (!id || yyjson_is_null(id)) &&
+	       (!res || yyjson_is_null(res) || yyjson_is_obj(res));
 }
 
 /* The version bits a mining.configure reply grants, limited to local. Only
@@ -921,15 +938,32 @@ static uint32_t configure_grant(yyjson_val *root, const uint32_t local)
 	return upstream & local;
 }
 
-/* A configure reply read anywhere but while waiting for it came too late:
- * the grant was already settled without it, so it is dropped rather than
- * taken as the answer to something else. */
+static void send_version_grant(proxy_instance_t *proxi);
+
+/* A configure reply read anywhere but while waiting for it (during subscribe
+ * or authorise, or later) is consumed here, never taken as the answer to
+ * something else. PPS Mais Brasil: when our offer is still unanswered on this
+ * connection it settles the grant after all, as a mining.set_version_mask
+ * would, and the offer is no longer withdrawn; a second answer is dropped. */
 static bool late_configure_reply(proxy_instance_t *proxi, yyjson_val *root)
 {
-	if (!configure_reply(root))
+	uint32_t grant;
+
+	if (!configure_reply(root, proxi->configure_unanswered))
 		return false;
-	LOGINFO("Proxy %d:%d %s ignoring late mining.configure reply, version rolling stays %08x",
-		proxi->id, proxi->subid, proxi->url, version_grant(proxi));
+	if (!proxi->configure_unanswered) {
+		LOGINFO("Proxy %d:%d %s ignoring extra mining.configure reply, version rolling stays %08x",
+			proxi->id, proxi->subid, proxi->url, version_grant(proxi));
+		return true;
+	}
+	proxi->configure_unanswered = false;
+	proxi->no_configure = false;
+	proxi->configure_losses = 0;
+	grant = configure_grant(root, ckpool.version_mask);
+	set_version_grant(proxi, grant);
+	LOGNOTICE("Proxy %d:%d %s late mining.configure reply: version rolling mask %08x",
+		  proxi->id, proxi->subid, proxi->url, grant);
+	send_version_grant(proxi);
 	return true;
 }
 
@@ -954,6 +988,7 @@ static enum configure_result offer_version_rolling(connsock_t *cs, proxy_instanc
 	bool sent;
 
 	set_version_grant(proxi, 0);
+	proxi->configure_unanswered = false;
 	req = configure_request(local);
 	sent = send_yyjson_msg(cs, req);
 	yyjson_mut_doc_free(req);
@@ -968,7 +1003,7 @@ static enum configure_result offer_version_rolling(connsock_t *cs, proxy_instanc
 		yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
 		uint32_t grant;
 
-		if (!configure_reply(root)) {
+		if (!configure_reply(root, true)) {
 			if (doc)
 				yyjson_doc_free(doc);
 			append_proxy_line(proxi, cs->buf);
@@ -996,9 +1031,11 @@ static enum configure_result offer_version_rolling(connsock_t *cs, proxy_instanc
 		LOGNOTICE("Proxy %d:%d %s no mining.configure reply within %d lines, version rolling off",
 			  proxi->id, proxi->subid, proxi->url, CONFIGURE_MAX_LINES);
 	} else {
-		LOGNOTICE("Proxy %d:%d %s no answer to mining.configure, version rolling off",
+		LOGNOTICE("Proxy %d:%d %s no answer to mining.configure yet, version rolling off until it comes",
 			  proxi->id, proxi->subid, proxi->url);
 	}
+	/* PPS Mais Brasil: an answer arriving later still settles the grant */
+	proxi->configure_unanswered = true;
 	return CONFIGURE_SILENT;
 }
 
@@ -1176,8 +1213,10 @@ retry:
 				goto out;
 			}
 		}
-	} else
+	} else {
 		set_version_grant(proxi, 0);
+		proxi->configure_unanswered = false;
+	}
 
 	/* Attempt to connect with the client description g*/
 	if (!proxi->no_params) {

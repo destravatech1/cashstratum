@@ -172,6 +172,11 @@ class FakeUpstream(object):
                     authorize reply, after the proxy's wait has expired
       none          not a stratum upstream that knows configure: answer it
                     with an "unknown method" error
+      braiins:<hex> as stratum.braiins.com:3333 does: grant, but with "id":null
+                    instead of the request's id
+      braiinslate:<hex>  the same id-null grant, held until the authorize
+                    arrives (after the proxy's wait) and sent just before the
+                    authorize reply, interleaved with it
     """
 
     def __init__(self, port, modes, coalesce=False):
@@ -244,6 +249,9 @@ class FakeUpstream(object):
         if m.startswith("grant:") or m.startswith("late:"):
             mask = m.split(":", 1)[1]
             return {"id": rid, "result": {"version-rolling": True, "version-rolling.mask": mask}, "error": None}
+        if m.startswith("braiins:") or m.startswith("braiinslate:"):
+            mask = m.split(":", 1)[1]
+            return {"id": None, "result": {"version-rolling": True, "version-rolling.mask": mask}, "error": None}
         if m == "refuse":
             return {"id": rid, "result": {"version-rolling": False}, "error": None}
         if m == "error":
@@ -286,7 +294,7 @@ class FakeUpstream(object):
                     mode = self.mode(idx)
                     if mode == "silent":
                         continue
-                    if mode.startswith("late:"):
+                    if mode.startswith("late:") or mode.startswith("braiinslate:"):
                         held = self._configure_reply(idx, rid)
                         continue
                     self.send(idx, self._configure_reply(idx, rid))
@@ -833,10 +841,53 @@ def run_late_reply(daemon):
         if not check("setup", "%s: miner connects and gets work" % label, a is not None):
             return
         flag, mask = cfg_mask(cfg)
-        check("negotiate", "%s: a late grant is ignored (grant stays 0)" % label,
-              flag is False, "reply=%s" % json.dumps(cfg))
+        # PPS Mais Brasil: a late answer still settles the grant
+        check("negotiate", "%s: a late grant still applies (1fffe000)" % label,
+              flag is True and mask == "1fffe000", "reply=%s" % json.dumps(cfg))
         ok, err = a.submit("U1")
         check("forward", "%s: plain share accepted and forwarded" % label, ok, err)
+        ok, err = a.submit("R1")
+        check("forward", "%s: rolled share accepted and forwarded with its bits" % label, ok, err)
+        end_to_end("end-to-end", sc)
+    finally:
+        sc.stop()
+
+
+def run_braiins(daemon, mode, label, tag):
+    """PPS Mais Brasil: the flow seen in production with stratum.braiins.com,
+    whose configure answer carries "id":null. Immediate (braiins:) it is the
+    answer within the wait; held until authorize (braiinslate:) it arrives
+    after the wait, interleaved with the authorize reply, and must neither
+    fail the authorise nor leave the grant at 0."""
+    sc = Scenario(daemon, [mode], tag=tag)
+    up = sc.upstream
+    try:
+        started = sc.ready(timeout=60)
+        if not check("negotiate", "%s: authorisation succeeds" % label, started and sc.alive()):
+            return
+        first_line_is_configure("negotiate", up)
+        log = sc.log()
+        check("negotiate", "%s: the authorise is never failed by the configure reply" % label,
+              "Failed initial authorise" not in log and "failed to authorise" not in log,
+              " || ".join(l[:200] for l in log.splitlines() if "authorise" in l.lower())[:400])
+        if mode.startswith("braiins:"):
+            cfg_t = next((t for i, t, m in up.lines if isinstance(m, dict) and m.get("method") == "mining.configure"), None)
+            sub_t = next((t for i, t, m in up.lines if isinstance(m, dict) and m.get("method") == "mining.subscribe"), None)
+            check("negotiate", "%s: no 5 s wait, the id-null reply is the answer" % label,
+                  cfg_t is not None and sub_t is not None and sub_t - cfg_t < 2.0,
+                  "configure to subscribe: %.2f s" % ((sub_t - cfg_t) if cfg_t and sub_t else -1))
+        a, cfg = sc.miner("before")
+        if not check("setup", "%s: miner connects and gets work" % label, a is not None):
+            return
+        flag, mask = cfg_mask(cfg)
+        check("miner-mask", "%s: miner offered the grant 1fffe000" % label,
+              flag is True and mask == "1fffe000", "reply=%s" % json.dumps(cfg))
+        ok, err = a.submit("U1")
+        check("forward", "%s: plain share accepted" % label, ok, err)
+        ok, err = a.submit("R1")
+        check("forward", "%s: rolled share accepted (not 'out of grant')" % label, ok, err)
+        ok, err = a.submit("R2")
+        check("forward", "%s: rolled share 00ffe000 accepted" % label, ok, err)
         end_to_end("end-to-end", sc)
     finally:
         sc.stop()
@@ -945,6 +996,8 @@ SCENARIOS = [
     ("badhex", lambda d: run_zero_grant(d, "badhex", "unparseable mask")),
     ("silent", lambda d: run_zero_grant(d, "silent", "no reply", wait_bound=6.5)),
     ("late", run_late_reply),
+    ("braiins", lambda d: run_braiins(d, "braiins:1fffe000", "Braiins id-null reply", "brn")),
+    ("braiins-late", lambda d: run_braiins(d, "braiinslate:1fffe000", "Braiins id-null reply after the wait", "brnl")),
     ("coalesce", lambda d: run_coalesced(d, "grant:1fffe000", "coalesced upstream writes", "coal")),
     ("coalesce-late", lambda d: run_coalesced(d, "late:1fffe000", "coalesced writes with a late configure reply", "coall")),
     ("push", run_push),
