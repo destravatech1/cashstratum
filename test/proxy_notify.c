@@ -445,6 +445,27 @@ static void test_configure_first(proxy_instance_t *proxi)
 	assert(subscribe_with(proxi, 1, SUBSCRIBE_REPLY));
 	assert(sent_count == 1 && strstr(sent_upstream[0], "\"method\":\"mining.subscribe\""));
 	assert(version_grant(proxi) == 0);
+
+	/* PPS Mais Brasil: still not asked just before CONFIGURE_RETRY... */
+	proxi->no_configure_at = time(NULL) - CONFIGURE_RETRY + 60;
+	assert(subscribe_with(proxi, 1, SUBSCRIBE_REPLY));
+	assert(sent_count == 1 && strstr(sent_upstream[0], "\"method\":\"mining.subscribe\""));
+	assert(proxi->no_configure);
+
+	/* ...but offered again on a reconnect after it, and a grant then
+	 * restores version rolling with a fresh count of losses */
+	proxi->no_configure_at = time(NULL) - CONFIGURE_RETRY;
+	proxi->configure_losses = CONFIGURE_MAX_LOSSES;
+	assert(subscribe_with(proxi, 2, CONFIGURE_GRANT("00ffe000"), SUBSCRIBE_REPLY));
+	assert(sent_count == 2);
+	assert(strstr(sent_upstream[0], "\"method\":\"mining.configure\""));
+	assert(strstr(sent_upstream[1], "\"method\":\"mining.subscribe\""));
+	assert(version_grant(proxi) == 0x00ffe000);
+	assert(!proxi->no_configure && proxi->configure_losses == 0);
+
+	/* Silent again: withdrawn again, from now */
+	assert(subscribe_with(proxi, 2, NULL, SUBSCRIBE_REPLY));
+	assert(proxi->no_configure && time(NULL) - proxi->no_configure_at < 5);
 	proxi->no_configure = false;
 	clear_sent();
 }

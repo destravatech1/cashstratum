@@ -363,6 +363,52 @@ static void test_set_version_mask(gdata_t *gdata, proxy_instance_t *a)
 	assert(nverdicts == 1 && !verdicts[0].result);
 }
 
+/* A share settled while it waited in proxy_send's queue (timeout,
+ * re-subscribe) is not written to the upstream; one still pending is. */
+static void test_settled_not_sent(gdata_t *gdata, proxy_instance_t *a)
+{
+	cs_msg_t *csmsgq = NULL;
+	yyjson_mut_doc *doc;
+	int64_t live, settled;
+	char buf[4096];
+	int sv[2], fd;
+	ssize_t n;
+
+	assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+	fd = a->cs.fd;
+	a->cs.fd = sv[0];
+	nverdicts = 0;
+	settled = queue_share(gdata, a, true);
+	live = queue_share(gdata, a, true);
+	drop_share(gdata, settled, "timeout");
+	assert(nverdicts == 1);
+
+	doc = yyjson_mut_pack("{sIss}", "id", settled, "method", "mining.submit");
+	add_yyjson_msgq(gdata, &csmsgq, a, doc, settled);	/* frees doc */
+	doc = yyjson_mut_pack("{sIss}", "id", live, "method", "mining.submit");
+	add_yyjson_msgq(gdata, &csmsgq, a, doc, live);
+	send_json_msgq(gdata, &csmsgq);
+	assert(!csmsgq && !a->sending);
+
+	n = recv(sv[1], buf, sizeof(buf) - 1, MSG_DONTWAIT);
+	assert(n > 0);
+	buf[n] = '\0';
+	{
+		char want[64];
+
+		snprintf(want, sizeof(want), "\"id\":%"PRId64, live);
+		assert(strstr(buf, want));
+		snprintf(want, sizeof(want), "\"id\":%"PRId64, settled);
+		assert(!strstr(buf, want));
+	}
+	/* Nothing more owed for the settled one, the live one still pending */
+	assert(nverdicts == 1 && share_pending(gdata, live));
+	drop_share(gdata, live, "dropped: test");
+	close(sv[0]);
+	close(sv[1]);
+	a->cs.fd = fd;
+}
+
 static void test_mask_secrets(void)
 {
 	char *m;
@@ -413,6 +459,7 @@ int main(void)
 	test_resubscribe(&gdata, &a, &b);
 	test_submit_drops(&gdata, &a);
 	test_set_version_mask(&gdata, &a);
+	test_settled_not_sent(&gdata, &a);
 	test_mask_secrets();
 	puts("upstream_verdict: all OK");
 	return 0;

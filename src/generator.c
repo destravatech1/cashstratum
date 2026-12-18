@@ -207,8 +207,9 @@ struct proxy_instance {
 	bool no_params; /* Doesn't want any parameters on subscribe */
 	/* Never answered mining.configure, or lost the connection during it
 	 * CONFIGURE_MAX_LOSSES times in a row, so isn't offered version rolling
-	 * again */
+	 * again until CONFIGURE_RETRY seconds after no_configure_at */
 	bool no_configure;
+	time_t no_configure_at; /* PPS Mais Brasil: when the offer was withdrawn */
 	/* Consecutive connections lost while offering mining.configure, reset
 	 * once it is answered */
 	int configure_losses;
@@ -838,6 +839,26 @@ static inline bool parent_proxy(const proxy_instance_t *proxy)
 #define CONFIGURE_MAX_LINES	64
 /* Consecutive connections lost during the offer before it is no longer made */
 #define CONFIGURE_MAX_LOSSES	2
+/* PPS Mais Brasil: seconds after a withdrawn offer before a reconnect makes it
+ * again, so one missed answer doesn't end version rolling (ASICBoost) on that
+ * upstream for the life of the process */
+#define CONFIGURE_RETRY		3600
+
+/* Whether this connect may offer version rolling: not withdrawn, or withdrawn
+ * at least CONFIGURE_RETRY seconds ago, in which case the offer is restored
+ * with a fresh count of losses. */
+static bool configure_offer_due(proxy_instance_t *proxi, const time_t now)
+{
+	if (!proxi->no_configure)
+		return true;
+	if (now - proxi->no_configure_at < CONFIGURE_RETRY)
+		return false;
+	LOGNOTICE("Proxy %d:%d %s offering version rolling again %d seconds after it was withdrawn",
+		  proxi->id, proxi->subid, proxi->url, (int)(now - proxi->no_configure_at));
+	proxi->no_configure = false;
+	proxi->configure_losses = 0;
+	return true;
+}
 
 static inline uint32_t version_grant(proxy_instance_t *proxi)
 {
@@ -1117,15 +1138,16 @@ static bool subscribe_stratum(connsock_t *cs, proxy_instance_t *proxi)
 {
 	/* Only offer version rolling upstream when we let miners roll at all,
 	 * and not to one that already gave up on the offer */
-	bool configure = ckpool.version_mask != 0 && !proxi->no_configure;
+	bool configure = ckpool.version_mask != 0 && configure_offer_due(proxi, time(NULL));
 	yyjson_mut_doc *req;
 	bool ret = false;
 
 retry:
 	/* Settle the version rolling grant first, so it is known before the
 	 * stratifier hears of this subscription. An upstream that never
-	 * answered is not asked again on any later connect of this proxy, so
-	 * the wait is paid once per proxy rather than on every reconnect.
+	 * answered is not asked again on a later connect of this proxy for
+	 * CONFIGURE_RETRY seconds, so the wait is paid at most once an hour
+	 * per proxy rather than on every reconnect.
 	 * Losing the connection during the offer may be a passing network
 	 * fault, so the offer is only withdrawn after CONFIGURE_MAX_LOSSES such
 	 * losses in a row. A lost connection is reconnected and subscribed
@@ -1140,8 +1162,10 @@ retry:
 		else {
 			configure = false;
 			if (res == CONFIGURE_SILENT ||
-			    ++proxi->configure_losses >= CONFIGURE_MAX_LOSSES)
+			    ++proxi->configure_losses >= CONFIGURE_MAX_LOSSES) {
 				proxi->no_configure = true;
+				proxi->no_configure_at = time(NULL);
+			}
 		}
 		if (res == CONFIGURE_LOST) {
 			discard_proxy_lines(proxi);
@@ -3038,6 +3062,17 @@ static void send_json_msgq(gdata_t *gdata, cs_msg_t **csmsgq)
 		 * to avoid sending parts of different messages */
 		if (proxy->sending  && proxy->sending != csmsg)
 			continue;
+		/* PPS Mais Brasil: a share that already has its verdict (timed
+		 * out, or its upstream re-subscribed) while it waited here is not
+		 * sent after all, unless part of it is already on the wire. The
+		 * upstream would only reject it, and its answer could no longer
+		 * settle anything. */
+		if (csmsg->ofs == 0 && csmsg->len > 0 && csmsg->share_id >= 0 &&
+		    !share_pending(gdata, csmsg->share_id)) {
+			LOGINFO("Proxy %d:%d not sending share %"PRId64" already settled",
+				proxy->id, proxy->subid, csmsg->share_id);
+			csmsg->len = 0;
+		}
 		while (csmsg->len > 0) {
 			int fd;
 
