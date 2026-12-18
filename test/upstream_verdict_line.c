@@ -227,27 +227,6 @@ static void test_forwarded_only_credit(void)
 	assert(user->urejected == 4096 && worker->urejected == 4096);
 }
 
-static void test_client_vr_mask(void)
-{
-	stratum_instance_t client = {0};
-	proxy_t proxy = {0};
-
-	ckpool.version_mask = 0x1fffe000;
-	ckpool.proxy = false;
-	assert(client_vr_mask(&client) == 0x1fffe000);
-
-	/* Proxy mode: nothing before an upstream grants anything */
-	ckpool.proxy = true;
-	assert(client_vr_mask(&client) == 0);
-	client.proxy = &proxy;
-	assert(client_vr_mask(&client) == 0);
-	proxy.vr_mask = 0x00ffe000;
-	assert(client_vr_mask(&client) == 0x00ffe000);
-	proxy.vr_mask = 0xffffffff;
-	assert(client_vr_mask(&client) == 0x1fffe000);
-	ckpool.proxy = false;
-}
-
 static void write_list(const char *path, const char *content)
 {
 	FILE *fp = fopen(path, "w");
@@ -350,7 +329,6 @@ int main(void)
 	ckpool.sdata = &sdata;
 	test_verdict_line();
 	test_forwarded_only_credit();
-	test_client_vr_mask();
 	test_userlist_revocation();
 	test_recv_queue_bound();
 	test_ip_counts();

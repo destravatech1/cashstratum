@@ -72,15 +72,18 @@ right after a (re)subscribe.
 
 ### Fail-closed upstream work
 
-- Version rolling: miners are offered only the bits the upstream granted in
-  `mining.configure` (intersected with `version_mask` and with the miner's own mask). An
-  upstream that does not answer `mining.configure` grants none. `mining.set_version_mask`
-  from the upstream is honoured and passed on to the miners bound to it. Shares with bits
-  outside the granted mask are rejected locally, or dropped with their verdict if the mask
-  shrank on the way.
+- Version rolling (upstream v1.11, BIP310): `mining.configure` is offered to the upstream
+  before `mining.subscribe`; its grant (limited to `version_mask`) is what miners bound to it
+  are offered, and before subscribe a miner is offered the grant common to every live
+  upstream. An upstream that does not answer grants none and is not asked again.
+  `mining.set_version_mask` from the upstream is relayed to the miners bound to it that
+  negotiated version rolling. Granted bits go upstream as the sixth `mining.submit`
+  parameter. Shares with bits outside the bound grant are rejected locally (never credited);
+  one whose grant shrank after it was accepted is dropped with its verdict
+  (`version bits outside upstream mask`).
 - A new subscription on an existing upstream id invalidates every job of the old session at
   once: shares on them are rejected as stale.
-- `ntime` may be rolled at most 600 seconds past the job (7000 outside proxy mode).
+- `ntime` may be rolled at most 600 seconds past the job (upstream v1.11 `NTIME_ROLL_MAX`).
 - A stale share is forwarded once; replays of the same hash are not forwarded again.
 
 ### Limits and the allowlist (I-25)

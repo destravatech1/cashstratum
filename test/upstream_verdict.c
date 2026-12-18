@@ -176,8 +176,9 @@ static void test_share_ids(gdata_t *gdata, proxy_instance_t *a)
 {
 	int64_t id = queue_share(gdata, a, false);
 
-	/* Never the id of one of our own requests (configure 1, suggest 41,
-	 * auth 42), whose answers come back on the same connection */
+	/* Never the id of one of our own requests (subscribe 0, suggest 41,
+	 * auth 42; configure is -1), whose answers come back on the same
+	 * connection */
 	assert(id >= 0x10000);
 	drop_share(gdata, id, "dropped: test");
 	assert(nverdicts == 0);	/* untracked: nothing owed */
@@ -329,36 +330,37 @@ static void test_submit_drops(gdata_t *gdata, proxy_instance_t *a)
 	assert(gdata->psends == NULL);
 }
 
-static void test_set_version_mask(proxy_instance_t *a)
+/* Upstream v1.11 owns version rolling (mining.configure before subscribe,
+ * mining.set_version_mask relayed as vmask=). Its messages must never be
+ * taken for a share's answer, and never settle one. */
+static void test_set_version_mask(gdata_t *gdata, proxy_instance_t *a)
 {
 	yyjson_doc *doc;
+	int64_t id;
 
 	ckpool.version_mask = 0x1fffe000;
-	a->version_rolling = true;
-	a->vr_mask = 0x1fffe000;
+	set_version_grant(a, 0x1fffe000);
+	nverdicts = 0;
+	id = queue_share(gdata, a, true);
 
-	doc = yyjson_read("[\"00ffe000\"]", 12, 0);
-	assert(parse_set_version_mask(a, yyjson_doc_get_root(doc)));
-	yyjson_doc_free(doc);
-	assert(a->version_rolling && a->vr_mask == 0x00ffe000);
-	assert(!strncmp(last_queued, "vrmask=", 7) && strstr(last_queued, "\"vrmask\":16769024"));
+	assert(parse_method(a, "{\"id\":null,\"method\":\"mining.set_version_mask\",\"params\":[\"00ffe000\"]}"));
+	assert(version_grant(a) == 0x00ffe000);
+	assert(!strncmp(last_queued, "vmask=", 6) && strstr(last_queued, "\"version_mask\":16769024"));
+	assert(nverdicts == 0 && share_pending(gdata, id));
 
 	/* Never more than we asked the upstream for */
 	doc = yyjson_read("[\"ffffffff\"]", 12, 0);
-	parse_set_version_mask(a, yyjson_doc_get_root(doc));
+	parse_version_grant(a, yyjson_doc_get_root(doc));
 	yyjson_doc_free(doc);
-	assert(a->vr_mask == 0x1fffe000);
+	assert(version_grant(a) == 0x1fffe000);
 
-	/* Nonsense turns version rolling off (fail closed) */
-	doc = yyjson_read("[\"zz\"]", 6, 0);
-	parse_set_version_mask(a, yyjson_doc_get_root(doc));
-	yyjson_doc_free(doc);
-	assert(!a->version_rolling && a->vr_mask == 0);
-	assert(strstr(last_queued, "\"vrmask\":0}"));
+	/* A late mining.configure reply (id -1) is consumed, not a verdict */
+	assert(parse_method(a, "{\"id\":-1,\"result\":{\"version-rolling\":true,\"version-rolling.mask\":\"1fffe000\"},\"error\":null}"));
+	assert(parse_share(gdata, a, "{\"id\":-1,\"result\":true,\"error\":null}") <= 0);
+	assert(nverdicts == 0 && share_pending(gdata, id));
 
-	/* Through the method dispatcher */
-	assert(parse_method(a, "{\"id\":null,\"method\":\"mining.set_version_mask\",\"params\":[\"1fffe000\"]}"));
-	assert(a->version_rolling && a->vr_mask == 0x1fffe000);
+	drop_share(gdata, id, "dropped: test");
+	assert(nverdicts == 1 && !verdicts[0].result);
 }
 
 static void test_mask_secrets(void)
@@ -410,7 +412,7 @@ int main(void)
 	test_timeout(&gdata, &a);
 	test_resubscribe(&gdata, &a, &b);
 	test_submit_drops(&gdata, &a);
-	test_set_version_mask(&a);
+	test_set_version_mask(&gdata, &a);
 	test_mask_secrets();
 	puts("upstream_verdict: all OK");
 	return 0;

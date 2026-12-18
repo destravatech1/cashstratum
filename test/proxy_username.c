@@ -15,6 +15,8 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 #include "../src/stratifier.c"
 
@@ -117,6 +119,76 @@ static void canon(const char *in, const char *want)
 	}
 }
 
+/* A miner that authorised with capitals submits with the same capitals; the
+ * folded client->workername must still match it. */
+static void submit_match(const char *authorised, const char *submitted, bool want)
+{
+	stratum_instance_t client = {0};
+	char buf[128];
+
+	snprintf(buf, sizeof(buf), "%s", authorised);
+	proxy_fold_username(buf);
+	client.workername = buf;
+	if (submit_worker_matches(&client, submitted) != want) {
+		fprintf(stderr, "submit_match(%s, %s) != %d\n", authorised, submitted, want);
+		abort();
+	}
+}
+
+static void allow(const char *workername, bool want)
+{
+	if (userlist_allows(workername) != want) {
+		fprintf(stderr, "userlist_allows(%s) != %d\n", workername, want);
+		abort();
+	}
+}
+
+/* The allowlist checks the username cut the same way generate_user() does,
+ * at the first '.' or '_', case-insensitively. A listed "ana_paula" is never
+ * the username of any worker: it would be credited to "ana". */
+static void test_userlist(void)
+{
+	char path[] = "/tmp/proxy_username_XXXXXX";
+	int fd = mkstemp(path);
+	FILE *fp;
+
+	assert(fd >= 0);
+	fp = fdopen(fd, "w");
+	assert(fp);
+	fputs("# allowlist\njoao\n  Maria  \n\nana_paula\n", fp);
+	fclose(fp);
+
+	ckpool.userlist = NULL;
+	allow("qualquer.rig1", true);
+
+	ckpool.userlist = path;
+	/* Registered base, with and without a rig */
+	allow("joao.rig1", true);
+	allow("joao", true);
+	allow("maria.s19", true);
+	/* Case: the username is matched case-insensitively */
+	allow("JOAO.Rig1", true);
+	allow("MaRiA", true);
+	/* '_' separates like '.': checked (and credited) as "joao" */
+	allow("joao_s19", true);
+	allow("joao_silva.rig1", true);
+	/* Unregistered */
+	allow("pedro.rig1", false);
+	allow("joaozinho.rig1", false);
+	allow("pedro_joao.rig1", false);
+	/* A listed name containing '_' never matches: its worker is "ana" */
+	allow("ana_paula.rig1", false);
+	allow("ana_paula", false);
+	allow("ana.rig1", false);
+	/* No username at all */
+	allow("", false);
+	allow(".rig1", false);
+	allow("_rig1", false);
+
+	ckpool.userlist = NULL;
+	unlink(path);
+}
+
 int main(void)
 {
 	/* Proxy mode: username lowercased, rig name kept as sent. */
@@ -128,10 +200,19 @@ int main(void)
 	fold("", "");
 	canon("JOAO", "joao");
 	canon("Joao", "joao");
+	submit_match("JOAO.Rig1", "JOAO.Rig1", true);
+	submit_match("JOAO.Rig1", "joao.Rig1", true);
+	submit_match("joao.Rig1", "Joao.Rig1", true);
+	submit_match("JOAO.Rig1", "joao.rig1", false);
+	submit_match("JOAO.Rig1", "maria.Rig1", false);
+
+	test_userlist();
 
 	/* Not proxy mode: untouched (Base58 stays case-significant). */
 	ckpool.proxy = false;
 	fold("JOAO.Rig1", "JOAO.Rig1");
+	submit_match("JOAO.Rig1", "JOAO.Rig1", true);
+	submit_match("JOAO.Rig1", "joao.Rig1", false);
 	puts("proxy_username: all OK");
 	return 0;
 }
