@@ -4825,6 +4825,20 @@ static void reset_bestshares_unattributed(sdata_t *sdata)
  * usernames are copied unchanged too. `in` and `out` must not overlap.
  * When !ckpool.proxy this makes one local, no-RPC generator_checkaddr()
  * call. */
+/* Proxy mode only: fold the username part of a workername (everything before
+ * the first '.' or '_', the same cut generate_user() uses) to lowercase, in
+ * place. The worker suffix (rig name) is left exactly as the miner sent it:
+ * it identifies the machine, whereas the username is the account key and
+ * "JOAO.rig1" must land on the same users/ file and sharelog as "joao.rig1".
+ * Never refuses a name, so firmware that sends capitals keeps working. */
+static void proxy_fold_username(char *workername)
+{
+	if (!ckpool.proxy)
+		return;
+	for (; *workername && *workername != '.' && *workername != '_'; workername++)
+		*workername = tolower((unsigned char)*workername);
+}
+
 static void canonicalise_username(const char *in, char *out, size_t outlen)
 {
 	bool addr_valid = false, script_unused = false, segwit_unused = false;
@@ -4845,6 +4859,10 @@ static void canonicalise_username(const char *in, char *out, size_t outlen)
 	}
 
 	snprintf(out, outlen, "%s", in);
+	/* Proxy mode skips the address classification above, so fold plain
+	 * usernames here to keep every lookup on one key. */
+	if (ckpool.proxy)
+		proxy_fold_username(out);
 }
 
 static user_instance_t *get_user(sdata_t *sdata, const char *username);
@@ -7730,6 +7748,15 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 		goto out;
 	}
 	pass = yyjson_mut_get_str(yyjson_mut_arr_get(params_val, 1));
+	if (ckpool.proxy) {
+		/* Canonical lowercase username for the user hash, users/ file
+		 * and sharelog; client->workername below keeps the same form
+		 * so read_userstats() still finds the username inside it. */
+		char *folded = strdupa(buf);
+
+		proxy_fold_username(folded);
+		buf = folded;
+	}
 	user = generate_user(client, buf);
 	if (unlikely(!user)) {
 		*err_doc = yyjson_string("Pool user limit reached");
@@ -8886,6 +8913,19 @@ bool stratifier_sv2_open_session(int64_t connector_id, uint32_t channel_id,
 	if (!sdata || workername_error(user_identity) || !out_instance_id || enonce1_len < 1 ||
 	    enonce1_len > 16)
 		return false;
+	/* Same allowlist gate as SV1 mining.authorize, before any instance or
+	 * user record exists. */
+	if (!userlist_allows(user_identity)) {
+		LOGNOTICE("SV2 session refused: username of %s is not registered",
+			  user_identity);
+		return false;
+	}
+	if (ckpool.proxy) {
+		char *folded = strdupa(user_identity);
+
+		proxy_fold_username(folded);
+		user_identity = folded;
+	}
 
 	id = connector_newclientid();
 	*out_instance_id = id;

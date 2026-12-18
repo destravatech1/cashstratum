@@ -2,9 +2,9 @@ AM_CPPFLAGS = -I$(top_srcdir)/src -I$(top_builddir)
 LDADD = $(top_builddir)/src/libckpool.a
 
 check_PROGRAMS = sha256 cashaddr addrclassify cbfinal cbscriptsig merklebranch nodecompat reject_stats \
-	password_diff v1_hostile base64 proxy_notify version_mask printable
+	password_diff v1_hostile base64 proxy_notify version_mask printable proxy_username
 TESTS = sha256 cashaddr addrclassify cbfinal cbscriptsig merklebranch nodecompat reject_stats \
-	password_diff v1_hostile base64 proxy_notify version_mask printable
+	password_diff v1_hostile base64 proxy_notify version_mask printable proxy_username
 
 # A config test (-T) refuses an unsafe existing socket directory, as a real
 # start does, and creates nothing.
@@ -45,6 +45,12 @@ password_diff_SOURCES = password_diff.c
 password_diff_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
 password_diff_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
 password_diff_LDFLAGS = -Wl,--gc-sections
+
+# Proxy-mode username folding (includes src/stratifier.c like password_diff).
+proxy_username_SOURCES = proxy_username.c
+proxy_username_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+proxy_username_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+proxy_username_LDFLAGS = -Wl,--gc-sections
 
 # Stratum V1 hostile input: malformed and abusive frames fed to the method
 # dispatcher and the subscribe, authorise and submit parsers in

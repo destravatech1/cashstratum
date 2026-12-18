@@ -1,0 +1,137 @@
+/*
+ * Copyright 2026 Con Kolivas
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the Free
+ * Software Foundation; either version 3 of the License, or (at your option)
+ * any later version.  See COPYING for more details.
+ *
+ * Proxy-mode username folding: the username part of a workername is lowercased
+ * before the user hash, users/ file and sharelog, so "JOAO.rig1" and "joao.rig1"
+ * are one account. The rig suffix is untouched and nothing is refused.
+ */
+#include "config.h"
+#include <assert.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+
+#include "../src/stratifier.c"
+
+/* The daemon defines these in ckpool.c, which this test does not link. */
+ckpool_t ckpool;
+
+static int log_count;
+static char last_log[DEFLOGBUFSIZ];
+
+void logmsg(int loglevel, const char *fmt, ...)
+{
+	va_list ap;
+
+	(void)loglevel;
+	va_start(ap, fmt);
+	vsnprintf(last_log, sizeof(last_log), fmt, ap);
+	va_end(ap);
+	log_count++;
+}
+
+/* PPS Mais Brasil: a rental dropped by add_submit() reaches the connector via
+ * send_proc(); record the request instead of queueing it. */
+static int queued_msgs;
+static char last_queued[256];
+
+void _queue_proc(proc_instance_t *pi, const char *msg, const char *file,
+		 const char *func, const int line)
+{
+	(void)pi; (void)file; (void)func; (void)line;
+	snprintf(last_queued, sizeof(last_queued), "%s", msg);
+	queued_msgs++;
+}
+
+/* add_submit() can announce a new difficulty, which reaches the message queue
+ * and the JSON encoder. A pinned client must never get that far, so these
+ * stand-ins abort rather than pretend to send. */
+bool _ckmsgq_add(ckmsgq_t *ckmsgq, void *data, bool head, const char *file,
+		 const char *func, const int line)
+{
+	(void)ckmsgq; (void)data; (void)head; (void)file; (void)func; (void)line;
+	abort();
+}
+
+yyjson_mut_doc *_yyjson_mut_pack(const char *file, const char *func, const int line,
+				 const char *types, const char *fmt, ...)
+{
+	(void)file; (void)func; (void)line; (void)types; (void)fmt;
+	abort();
+}
+
+void yyjson_mut_doc_free(yyjson_mut_doc *doc)
+{
+	(void)doc;
+	abort();
+}
+
+bool unsafe_yyjson_val_pool_grow(yyjson_val_pool *pool, const yyjson_alc *alc,
+				 size_t count)
+{
+	(void)pool; (void)alc; (void)count;
+	abort();
+}
+
+#ifdef HAVE_SV2
+double sv2_strat_set_instance_diff(int64_t instance_id, double diff)
+{
+	(void)instance_id; (void)diff;
+	abort();
+}
+#endif
+
+
+/* Not a proxy-mode path; satisfies the link only. */
+bool generator_checkaddr(const char *addr, bool *script, bool *segwit)
+{
+	(void)addr; *script = false; *segwit = false;
+	return false;
+}
+
+static void fold(const char *in, const char *want)
+{
+	char buf[128];
+
+	snprintf(buf, sizeof(buf), "%s", in);
+	proxy_fold_username(buf);
+	if (strcmp(buf, want)) {
+		fprintf(stderr, "fold(%s) = %s, want %s\n", in, buf, want);
+		abort();
+	}
+}
+
+static void canon(const char *in, const char *want)
+{
+	char buf[CANON_USERNAME_SIZE];
+
+	canonicalise_username(in, buf, sizeof(buf));
+	if (strcmp(buf, want)) {
+		fprintf(stderr, "canon(%s) = %s, want %s\n", in, buf, want);
+		abort();
+	}
+}
+
+int main(void)
+{
+	/* Proxy mode: username lowercased, rig name kept as sent. */
+	ckpool.proxy = true;
+	fold("JOAO.Rig1", "joao.Rig1");
+	fold("Joao_Rig1", "joao_Rig1");
+	fold("JOAO", "joao");
+	fold("joao.rig1", "joao.rig1");
+	fold("", "");
+	canon("JOAO", "joao");
+	canon("Joao", "joao");
+
+	/* Not proxy mode: untouched (Base58 stays case-significant). */
+	ckpool.proxy = false;
+	fold("JOAO.Rig1", "JOAO.Rig1");
+	puts("proxy_username: all OK");
+	return 0;
+}
