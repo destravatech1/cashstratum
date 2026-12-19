@@ -533,6 +533,10 @@ static void test_rental_below_upstream_dropped(void)
 
 	ckpool.proxy = true;
 	proxy.diff_known = true;
+	/* Ramp disabled (rental_ramp_max 0): the immediate drop of before
+	 * the ramp; the ramp itself is covered by the test_ramp_* cases. */
+	ckpool.rental_ramp_stall = 180;
+	ckpool.rental_ramp_max = 0;
 
 	/* Right after a (re)subscribe the proxy diff is only the startdiff
 	 * placeholder: the floor must not act on it (P-08). */
@@ -625,6 +629,284 @@ static void test_authorise_clamped_to_upstream(void)
 	assert(client.diff == 65536);
 }
 
+
+/* PPS Mais Brasil: rental ramp. Times are synthetic wall-clock seconds. */
+#define RT 1000000
+
+static void ramp_conf(int stall, int max, int cooldown)
+{
+	ckpool.rental_ramp_stall = stall;
+	ckpool.rental_ramp_max = max;
+	ckpool.rental_ramp_cooldown = cooldown;
+}
+
+/* 0 in either key disables the ramp: drop at once, as before the ramp. */
+static void test_ramp_disabled(void)
+{
+	proxy_t proxy = {0};
+
+	ramp_conf(180, 0, 1800);
+	assert(rental_ramp_share(&proxy, "7", 2048, 500000, RT) == RAMP_OFF);
+	ramp_conf(0, 900, 1800);
+	assert(rental_ramp_share(&proxy, "7", 2048, 500000, RT) == RAMP_OFF);
+	assert(!proxy.ramp.active);
+}
+
+/* The upstream climbs to the rental diff within the window: no drop, and the
+ * ramp ends with success. */
+static void test_ramp_success(void)
+{
+	proxy_t proxy = {0};
+
+	ramp_conf(180, 900, 1800);
+	assert(rental_ramp_share(&proxy, "7", 2048, 500000, RT) == RAMP_KEEP);
+	assert(proxy.ramp.active && proxy.ramp.start == RT && proxy.ramp.floor == 500000);
+	rental_ramp_diff(&proxy, 16384, true, 500000, RT + 60);
+	assert(proxy.ramp.last_rise == RT + 60 && proxy.ramp.last_diff == 16384);
+	assert(rental_ramp_share(&proxy, "8", 16384, 500000, RT + 200) == RAMP_KEEP);
+	rental_ramp_diff(&proxy, 131072, true, 500000, RT + 230);
+	/* A fall is logged but does not restart the stall timer */
+	rental_ramp_diff(&proxy, 65536, true, 500000, RT + 260);
+	assert(proxy.ramp.last_rise == RT + 230 && proxy.ramp.last_diff == 65536);
+	assert(rental_ramp_share(&proxy, "7", 65536, 500000, RT + 400) == RAMP_KEEP);
+	rental_ramp_diff(&proxy, 524288, true, 500000, RT + 405);
+	assert(!proxy.ramp.active && proxy.ramp.cooldown_until == 0);
+	/* No ramp running: a diff from the upstream changes nothing */
+	rental_ramp_diff(&proxy, 1024, true, 500000, RT + 500);
+	assert(!proxy.ramp.active);
+}
+
+/* No upstream rise for rental_ramp_stall s: give up, drop, cooldown; after the
+ * cooldown a new ramp may start. */
+static void test_ramp_stall_and_cooldown(void)
+{
+	proxy_t proxy = {0};
+
+	ramp_conf(180, 900, 1800);
+	assert(rental_ramp_share(&proxy, "7", 2048, 500000, RT) == RAMP_KEEP);
+	assert(rental_ramp_share(&proxy, "7", 2048, 500000, RT + 179) == RAMP_KEEP);
+	assert(rental_ramp_share(&proxy, "7", 2048, 500000, RT + 180) == RAMP_GAVE_UP);
+	assert(!proxy.ramp.active && proxy.ramp.cooldown_until == RT + 180 + 1800);
+	/* Cooldown: no new ramp, every rental is dropped */
+	assert(rental_ramp_share(&proxy, "8", 2048, 500000, RT + 181) == RAMP_COOLDOWN);
+	assert(rental_ramp_share(&proxy, "8", 2048, 500000, RT + 1979) == RAMP_COOLDOWN);
+	assert(rental_ramp_cooldown_left(&proxy, RT + 1979) == 1);
+	assert(rental_ramp_cooldown_left(&proxy, RT + 1980) == 0);
+	assert(rental_ramp_share(&proxy, "8", 2048, 500000, RT + 1980) == RAMP_KEEP);
+	assert(proxy.ramp.active && proxy.ramp.start == RT + 1980);
+
+	/* Cooldown 0: a new ramp may start right after a give-up */
+	memset(&proxy, 0, sizeof(proxy));
+	ramp_conf(180, 900, 0);
+	assert(rental_ramp_share(&proxy, "7", 2048, 500000, RT) == RAMP_KEEP);
+	assert(rental_ramp_share(&proxy, "7", 2048, 500000, RT + 100) == RAMP_KEEP);
+	assert(rental_ramp_share(&proxy, "7", 2048, 500000, RT + 180) == RAMP_GAVE_UP);
+	assert(rental_ramp_share(&proxy, "7", 2048, 500000, RT + 181) == RAMP_KEEP);
+}
+
+/* Rising, but still below the rental diff after rental_ramp_max s: give up. */
+static void test_ramp_max(void)
+{
+	proxy_t proxy = {0};
+	double d = 2048;
+	int t;
+
+	ramp_conf(180, 900, 1800);
+	assert(rental_ramp_share(&proxy, "7", d, 500000, RT) == RAMP_KEEP);
+	for (t = 100; t < 900; t += 100) {
+		d *= 1.5;
+		rental_ramp_diff(&proxy, d, true, 500000, RT + t);
+		assert(rental_ramp_share(&proxy, "7", d, 500000, RT + t + 50) == RAMP_KEEP);
+	}
+	assert(d < 500000);
+	assert(rental_ramp_share(&proxy, "7", d, 500000, RT + 899) == RAMP_KEEP);
+	assert(rental_ramp_share(&proxy, "7", d, 500000, RT + 900) == RAMP_GAVE_UP);
+	assert(proxy.ramp.cooldown_until == RT + 900 + 1800);
+}
+
+/* Every rental left: the stale ramp neither gives up on the next rental nor
+ * starts a cooldown; a fresh ramp starts. */
+static void test_ramp_stale_restarts(void)
+{
+	proxy_t proxy = {0};
+
+	ramp_conf(180, 900, 1800);
+	assert(rental_ramp_share(&proxy, "7", 2048, 500000, RT) == RAMP_KEEP);
+	assert(rental_ramp_share(&proxy, "9", 2048, 500000, RT + 5000) == RAMP_KEEP);
+	assert(proxy.ramp.active && proxy.ramp.start == RT + 5000 && !proxy.ramp.cooldown_until);
+}
+
+/* A new upstream session restarts the stall timer (its vardiff starts over)
+ * but rental_ramp_max still counts from the ramp start. */
+static void test_ramp_resubscribe(void)
+{
+	proxy_t proxy = {0};
+
+	ramp_conf(180, 900, 1800);
+	assert(rental_ramp_share(&proxy, "7", 4096, 500000, RT) == RAMP_KEEP);
+	rental_ramp_resubscribed(&proxy);
+	assert(proxy.ramp.active);
+	assert(rental_ramp_share(&proxy, "7", 4096, 500000, RT + 100) == RAMP_KEEP);
+	rental_ramp_diff(&proxy, 1024, false, 500000, RT + 170);
+	assert(proxy.ramp.last_rise == RT + 170 && proxy.ramp.last_diff == 1024);
+	assert(rental_ramp_share(&proxy, "7", 1024, 500000, RT + 250) == RAMP_KEEP);
+	/* 300 s without a rise since the start, but only 130 s since the new
+	 * session's first diff: kept */
+	assert(rental_ramp_share(&proxy, "7", 1024, 500000, RT + 300) == RAMP_KEEP);
+	rental_ramp_diff(&proxy, 8192, true, 500000, RT + 400);
+	assert(rental_ramp_share(&proxy, "7", 8192, 500000, RT + 450) == RAMP_KEEP);
+	assert(rental_ramp_share(&proxy, "7", 8192, 500000, RT + 500) == RAMP_KEEP);
+	rental_ramp_diff(&proxy, 65536, true, 500000, RT + 550);
+	assert(rental_ramp_share(&proxy, "7", 65536, 500000, RT + 600) == RAMP_KEEP);
+	assert(rental_ramp_share(&proxy, "7", 65536, 500000, RT + 700) == RAMP_KEEP);
+	rental_ramp_diff(&proxy, 131072, true, 500000, RT + 800);
+	assert(rental_ramp_share(&proxy, "7", 131072, 500000, RT + 850) == RAMP_KEEP);
+	log_count = 0;
+	assert(proxy.ramp.start == RT);
+	assert(rental_ramp_share(&proxy, "7", 131072, 500000, RT + 900) == RAMP_GAVE_UP);
+	assert(strstr(last_log, "still below"));
+}
+
+/* The need is the rental's own diff when above its floor (a d= pin at 10M
+ * on a 500k floor): the ramp only succeeds once the upstream reaches it. */
+static void test_ramp_need_is_client_diff(void)
+{
+	stratum_instance_t client;
+	worker_instance_t worker;
+	user_instance_t user;
+	proxy_t proxy = {0};
+	sdata_t sdata;
+	workbase_t wb;
+
+	ramp_conf(180, 900, 1800);
+	memset(&client, 0, sizeof(client));
+	client.base_suggest_diff = 500000;
+	client.diff = 10000000;
+	assert(rental_need(&client) == 10000000);
+	client.diff = 500000;
+	assert(rental_need(&client) == 500000);
+
+	assert(rental_ramp_share(&proxy, "7", 2048, 10000000, RT) == RAMP_KEEP);
+	rental_ramp_diff(&proxy, 1048576, true, 10000000, RT + 100);
+	assert(proxy.ramp.active);		/* past the floor, not the 10M */
+	rental_ramp_diff(&proxy, 16777216, true, 10000000, RT + 150);
+	assert(!proxy.ramp.active);
+
+	/* add_submit: a 10M rental on an upstream at 1M (above its 500k floor)
+	 * is ramped, not left mining at a 90% loss */
+	ckpool.proxy = true;
+	memset(&proxy, 0, sizeof(proxy));
+	proxy.diff_known = true;
+	setup_client(&client, &sdata, &wb, &worker, &user);
+	client.proxy = &proxy;
+	client.id = 44;
+	client.rental_diff = true;
+	client.base_suggest_diff = 500000;
+	client.diff = client.old_diff = client.suggest_diff = 10000000;
+	client.pinned_diff = true;
+	wb.diff = 1048576;
+	queued_msgs = 0;
+	add_submit(&client, 1048576, true, true);
+	assert(queued_msgs == 0 && proxy.ramp.active && proxy.ramp.floor == 10000000);
+	/* after a give-up the same rental is dropped */
+	proxy.ramp.active = false;
+	proxy.ramp.cooldown_until = time(NULL) + 1800;
+	add_submit(&client, 1048576, true, true);
+	assert(queued_msgs == 1 && !strncmp(last_queued, "dropclient=44,", 14));
+	ckpool.proxy = false;
+}
+
+/* During the cooldown a rental below its need is refused at authorisation,
+ * before it mines a share the marketplace would bill. */
+static void test_ramp_cooldown_refuses_authorise(void)
+{
+	stratum_instance_t client = {0};
+	proxy_t proxy = {0};
+
+	ramp_conf(180, 900, 1800);
+	ckpool.proxy = true;
+	strcpy(client.identity, "7");
+	client.address[0] = '\0';
+	client.workername = "clienteteste.rig";
+	client.proxy = &proxy;
+	client.rental_diff = true;
+	client.base_suggest_diff = 500000;
+	client.diff = 500000;
+	proxy.diff = 2048;
+	proxy.diff_known = true;
+
+	assert(!rental_refused_in_cooldown(&client));	/* no give-up yet */
+	proxy.ramp.cooldown_until = time(NULL) + 600;
+	log_count = 0;
+	assert(rental_refused_in_cooldown(&client));
+	assert(log_count == 1 && strstr(last_log, "Refusing rental client 7"));
+	/* the need is the client's own diff */
+	proxy.diff = 1048576;
+	assert(!rental_refused_in_cooldown(&client));
+	client.diff = 10000000;
+	assert(rental_refused_in_cooldown(&client));
+	client.diff = 500000;
+	proxy.diff = 2048;
+	/* not on the startdiff placeholder (P-08) */
+	proxy.diff_known = false;
+	assert(!rental_refused_in_cooldown(&client));
+	proxy.diff_known = true;
+	/* not a rental */
+	client.rental_diff = false;
+	assert(!rental_refused_in_cooldown(&client));
+	client.rental_diff = true;
+	/* ramp disabled: dropped on the first share as before, not refused */
+	ramp_conf(180, 0, 1800);
+	assert(!rental_refused_in_cooldown(&client));
+	ramp_conf(180, 900, 1800);
+	/* cooldown over */
+	proxy.ramp.cooldown_until = time(NULL) - 1;
+	assert(!rental_refused_in_cooldown(&client));
+	client.workername = NULL;
+	ckpool.proxy = false;
+}
+
+/* Once the upstream is at or above a rental's floor an unpinned rental takes
+ * the upstream diff, up or down (capped at maxdiff), so none of its shares is
+ * accepted and billed below what the upstream pays; below the floor it keeps
+ * the floor. A pinned rental is left to the d= pin. */
+static void test_rental_follows_upstream(void)
+{
+	stratum_instance_t client = {0};
+	proxy_t proxy = {0};
+
+	client.base_suggest_diff = 500000;
+	assert(rental_upstream_target(&client, 100000) == 500000);
+	assert(rental_upstream_target(&client, 500000) == 500000);
+	assert(rental_upstream_target(&client, 5242880) == 5242880);
+	ckpool.maxdiff = 2000000;
+	assert(rental_upstream_target(&client, 5242880) == 2000000);
+	ckpool.maxdiff = 0;
+
+	ckpool.proxy = true;
+	strcpy(client.identity, "7");
+	client.proxy = &proxy;
+	client.rental_diff = true;
+	client.diff = client.old_diff = 500000;
+	proxy.diff = 5242880;
+	proxy.diff_known = true;
+	assert(clamp_to_upstream_diff(&client));
+	assert(client.diff == 5242880);
+	proxy.diff = 1048576;
+	assert(clamp_to_upstream_diff(&client));
+	assert(client.diff == 1048576);
+	/* below the floor: untouched (ramp or drop) */
+	proxy.diff = 4096;
+	assert(!clamp_to_upstream_diff(&client));
+	assert(client.diff == 1048576);
+	/* pinned: untouched */
+	proxy.diff = 5242880;
+	client.pinned_diff = true;
+	assert(!clamp_to_upstream_diff(&client));
+	assert(client.diff == 1048576);
+	ckpool.proxy = false;
+}
+
 int main(void)
 {
 	ckpool.mindiff = POOL_MINDIFF;
@@ -646,6 +928,15 @@ int main(void)
 	test_repin_logs_suggest_again();
 	test_rental_below_upstream_dropped();
 	test_authorise_clamped_to_upstream();
+	test_ramp_disabled();
+	test_ramp_success();
+	test_ramp_stall_and_cooldown();
+	test_ramp_max();
+	test_ramp_stale_restarts();
+	test_ramp_resubscribe();
+	test_ramp_need_is_client_diff();
+	test_ramp_cooldown_refuses_authorise();
+	test_rental_follows_upstream();
 	puts("password_diff: all OK");
 	return 0;
 }

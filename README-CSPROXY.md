@@ -66,9 +66,41 @@ A share is credited at `min(client difficulty, upstream difficulty of its job)`,
 line's `diff`, in `shares`, and in the verdict line. A client is never left above the
 upstream difficulty: at authorisation (once the upstream has sent its difficulty) and
 whenever the upstream difficulty drops, with the usual job-id handover. Rentals
-(`useragent_diff`) keep their floor and are dropped when the upstream difficulty is below
-it, but only on a difficulty the upstream actually sent, not on the `startdiff` placeholder
-right after a (re)subscribe.
+(`useragent_diff`) keep their floor while the upstream difficulty is below it (see the
+ramp below), and only on a difficulty the upstream actually sent, not on the `startdiff`
+placeholder right after a (re)subscribe. Once the upstream difficulty is at or above a
+rental's floor, an unpinned rental mines at exactly the upstream difficulty (capped at
+`maxdiff`), up or down, with the job-id handover: below it its shares between the two would
+be accepted, and billed by the marketplace, but never forwarded nor paid. Other miners are
+not raised: a share of theirs below the upstream difficulty is accepted and not forwarded
+(verdict `forwarded:false`), as before.
+
+### Rental ramp
+
+An upstream such as Braiins sets our difficulty from the share **rate** on its connection
+(it ignores `suggest_difficulty` and `d=`), and every client shares that one connection. A
+rental dropped on its first share keeps the rate, and so the upstream difficulty, low
+forever. Instead, when a rental share arrives while the upstream difficulty is below the
+rental's need (its current difficulty, at least its floor; a `d=` pin above the floor
+counts), a ramp starts on that upstream: rentals keep mining and every share is forwarded,
+credited at most the upstream difficulty (I-13) meanwhile. The upstream sees the rental's
+share rate and raises its difficulty; the ramp succeeds once it reaches the highest need of
+the rentals on it.
+
+| key | default | meaning |
+|---|---|---|
+| `rental_ramp_stall` | `180` | seconds without an upstream difficulty rise before giving up |
+| `rental_ramp_max` | `900` | seconds in all before giving up |
+| `rental_ramp_cooldown` | `1800` | seconds after a give-up with no new ramp on that upstream; rentals below their need are refused at `mining.authorize` meanwhile (before mining a billed share) |
+
+`0` in `rental_ramp_stall` or `rental_ramp_max` disables the ramp: rentals are dropped on
+their first share below their need, as before. A give-up drops the rentals on their next
+share. A new upstream session (resubscribe) pauses the ramp until the upstream sends a
+difficulty, then restarts the stall timer; `rental_ramp_max` keeps counting from the ramp
+start. A ramp with no rental share for `rental_ramp_stall` seconds is forgotten (no
+cooldown). Logged at warning: `Rental ramp started`, `succeeded`, `gave up` (with the
+reason and the cooldown), `Refusing rental client`; at notice: each upstream rise or fall
+during the ramp, and each rental difficulty change that follows the upstream.
 
 ### Fail-closed upstream work
 

@@ -196,6 +196,15 @@ struct ckpool_instance {
 	 * stratifier receive queues before it is dropped. 1000 when absent from
 	 * the config, 0 for no limit. */
 	int maxrecvqueue;
+	/* PPS Mais Brasil: bounded ramp for rentals (useragent_diff floor) on
+	 * an upstream whose difficulty is below their floor. Seconds without
+	 * an upstream difficulty rise before giving up (default 180), seconds
+	 * in all before giving up (default 900; 0 in either disables the ramp:
+	 * immediate drop), and seconds after a give-up before a new ramp on
+	 * the same upstream (default 1800, 0 for none). */
+	int rental_ramp_stall;
+	int rental_ramp_max;
+	int rental_ramp_cooldown;
 	/* Maximum distinct users to create from authorisations, 0 to disable */
 	int maxusers;
 	/* Maximum concurrent subclient instances one passthrough, node or

@@ -2059,6 +2059,18 @@ static void parse_config(void)
 	yyjson_obj_get_int(&ckpool.maxrecvqueue, json_conf, "maxrecvqueue");
 	if (ckpool.maxrecvqueue < 0)
 		ckpool.maxrecvqueue = 0;
+	ckpool.rental_ramp_stall = 180;
+	yyjson_obj_get_int(&ckpool.rental_ramp_stall, json_conf, "rental_ramp_stall");
+	if (ckpool.rental_ramp_stall < 0)
+		ckpool.rental_ramp_stall = 0;
+	ckpool.rental_ramp_max = 900;
+	yyjson_obj_get_int(&ckpool.rental_ramp_max, json_conf, "rental_ramp_max");
+	if (ckpool.rental_ramp_max < 0)
+		ckpool.rental_ramp_max = 0;
+	ckpool.rental_ramp_cooldown = 1800;
+	yyjson_obj_get_int(&ckpool.rental_ramp_cooldown, json_conf, "rental_ramp_cooldown");
+	if (ckpool.rental_ramp_cooldown < 0)
+		ckpool.rental_ramp_cooldown = 0;
 	yyjson_obj_get_int(&ckpool.maxusers, json_conf, "maxusers");
 	yyjson_obj_get_int(&ckpool.maxsubclients, json_conf, "maxsubclients");
 	yyjson_obj_get_bool(&ckpool.reconnect, json_conf, "reconnect");
@@ -2303,6 +2315,9 @@ static void report_config(void)
 	printf("maxsendqueue = %"PRId64"\n", ckpool.maxsendqueue);
 	printf("maxclientsperip = %d\n", ckpool.maxclientsperip);
 	printf("maxrecvqueue = %d\n", ckpool.maxrecvqueue);
+	printf("rental_ramp_stall = %d\n", ckpool.rental_ramp_stall);
+	printf("rental_ramp_max = %d\n", ckpool.rental_ramp_max);
+	printf("rental_ramp_cooldown = %d\n", ckpool.rental_ramp_cooldown);
 	printf("maxusers = %d\n", ckpool.maxusers);
 	printf("maxsubclients = %d\n", ckpool.maxsubclients);
 	printf("reconnect = %s\n", ckpool.reconnect ? "true" : "false");

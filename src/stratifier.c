@@ -289,6 +289,25 @@ typedef struct stratifier_data sdata_t;
 
 typedef struct proxy_base proxy_t;
 
+/* PPS Mais Brasil: an upstream sets our difficulty from the share RATE it sees
+ * on its connection, not from the difficulty of our shares, so a rental
+ * dropped on its first share keeps the upstream difficulty low forever. The
+ * ramp keeps rentals (useragent_diff floor) mining at their floor while the
+ * upstream difficulty is below it, so the upstream sees their share rate and
+ * raises its difficulty, and gives up (drops them, as before the ramp) when
+ * the upstream does not follow. One ramp per upstream: all rentals on it
+ * share the one upstream connection. Times are wall-clock seconds. */
+typedef struct rental_ramp {
+	bool active;
+	time_t start;		/* ramp started */
+	time_t last_rise;	/* last upstream diff rise (or ramp start/resubscribe) */
+	time_t last_share;	/* last rental share below the floor */
+	time_t cooldown_until;	/* no new ramp before this, after a give-up */
+	double start_diff;	/* upstream diff when the ramp started */
+	double last_diff;	/* last upstream diff seen during the ramp */
+	int64_t floor;		/* highest rental floor in the ramp */
+} rental_ramp_t;
+
 /* Per client stratum instance == workers */
 struct stratum_instance {
 	UT_hash_handle hh;
@@ -494,6 +513,8 @@ struct proxy_base {
 	/* PPS Mais Brasil: whether diff came from the upstream since the last
 	 * subscribe rather than the startdiff placeholder. */
 	bool diff_known;
+	/* PPS Mais Brasil: rental ramp on this upstream, under ramp_lock. */
+	rental_ramp_t ramp;
 };
 
 typedef struct session session_t;
@@ -3972,6 +3993,186 @@ static void update_vmask(const char *cmd)
 	version_grant_changed(sdata, proxy, old, grant);
 }
 
+/* PPS Mais Brasil: rental ramp (see rental_ramp_t). Guards every proxy's
+ * ramp: taken from share threads and from update_diff/update_subscribe. */
+static pthread_mutex_t ramp_lock = PTHREAD_MUTEX_INITIALIZER;
+
+enum rental_ramp_verdict {
+	RAMP_KEEP,	/* ramping: keep the rental mining */
+	RAMP_OFF,	/* ramp disabled in the config: drop */
+	RAMP_GAVE_UP,	/* this share ended the ramp: drop */
+	RAMP_COOLDOWN,	/* a ramp gave up recently on this upstream: drop */
+};
+
+static const char *rental_ramp_reason[] = {
+	"ramping",
+	"rental ramp disabled",
+	"rental ramp gave up",
+	"rental ramp cooldown",
+};
+
+static bool rental_ramp_enabled(void)
+{
+	return ckpool.rental_ramp_stall > 0 && ckpool.rental_ramp_max > 0;
+}
+
+/* A rental share on proxy while its upstream diff updiff (one the upstream
+ * sent) is below the rental's floor. Starts or continues the ramp. RAMP_KEEP
+ * keeps the rental mining at its floor: its shares are forwarded and credited
+ * at most updiff (I-13). Any other verdict means drop it, as before the ramp:
+ * the ramp is disabled, has just given up (no upstream rise for
+ * rental_ramp_stall s, or still below the floor after rental_ramp_max s), or
+ * gave up less than rental_ramp_cooldown s ago. */
+static enum rental_ramp_verdict rental_ramp_share(proxy_t *proxy, const char *identity,
+						  const double updiff, const int64_t floor,
+						  const time_t now)
+{
+	rental_ramp_t *r = &proxy->ramp;
+	enum rental_ramp_verdict ret = RAMP_KEEP;
+	const char *why = NULL;
+
+	if (!rental_ramp_enabled())
+		return RAMP_OFF;
+
+	pthread_mutex_lock(&ramp_lock);
+	/* Every rental left: the ramp is stale, a later one starts afresh
+	 * rather than giving up at once on old timers. */
+	if (r->active && now - r->last_share >= ckpool.rental_ramp_stall) {
+		LOGNOTICE("Rental ramp on proxy %d:%d ended: no rental share below the floor for %ld s",
+			  proxy->id, proxy->subid, (long)(now - r->last_share));
+		r->active = false;
+	}
+	if (!r->active) {
+		if (now < r->cooldown_until) {
+			ret = RAMP_COOLDOWN;
+			goto out;
+		}
+		r->active = true;
+		r->start = r->last_rise = r->last_share = now;
+		r->start_diff = r->last_diff = updiff;
+		r->floor = floor;
+		LOGWARNING("Rental ramp started on proxy %d:%d by client %s: upstream diff %.0f below rental diff %"PRId64"; rentals keep mining until the upstream reaches it (give up after %d s without a rise or %d s in all)",
+			   proxy->id, proxy->subid, identity, updiff, floor,
+			   ckpool.rental_ramp_stall, ckpool.rental_ramp_max);
+		goto out;
+	}
+	r->last_share = now;
+	if (floor > r->floor)
+		r->floor = floor;
+	if (now - r->last_rise >= ckpool.rental_ramp_stall)
+		why = "no upstream diff rise";
+	else if (now - r->start >= ckpool.rental_ramp_max)
+		why = "upstream diff still below the rental diff";
+	if (why) {
+		r->active = false;
+		r->cooldown_until = now + ckpool.rental_ramp_cooldown;
+		LOGWARNING("Rental ramp on proxy %d:%d gave up after %ld s: %s (last rise %ld s ago); upstream diff %.0f (started at %.0f), rental diff %"PRId64"; dropping rentals and refusing new ones, no new ramp for %d s",
+			   proxy->id, proxy->subid, (long)(now - r->start), why,
+			   (long)(now - r->last_rise), updiff, r->start_diff, r->floor,
+			   ckpool.rental_ramp_cooldown);
+		ret = RAMP_GAVE_UP;
+	}
+out:
+	pthread_mutex_unlock(&ramp_lock);
+	return ret;
+}
+
+/* The upstream sent diff on proxy; was_known is false for the first diff
+ * after a (re)subscribe. r->floor is the highest rental need (rental_need)
+ * in the ramp. Logs each rise during a ramp, restarts the stall
+ * timer on a rise or on a new upstream session (its vardiff starts over;
+ * rental_ramp_max keeps counting from the ramp start), and ends the ramp
+ * once the upstream diff reaches the floor. */
+static void rental_ramp_diff(proxy_t *proxy, const double diff, const bool was_known,
+			     const int64_t need, const time_t now)
+{
+	rental_ramp_t *r = &proxy->ramp;
+
+	pthread_mutex_lock(&ramp_lock);
+	if (!r->active)
+		goto out;
+	/* need: the highest rental need on this upstream after update_diff
+	 * moved the rentals, 0 when none is connected (keep the last one). */
+	if (need)
+		r->floor = need;
+	if (!was_known) {
+		LOGNOTICE("Rental ramp on proxy %d:%d: upstream subscribed again, diff %.0f, stall timer restarted (%ld s into the ramp)",
+			  proxy->id, proxy->subid, diff, (long)(now - r->start));
+		r->last_rise = now;
+		r->last_diff = diff;
+	} else if (diff > r->last_diff) {
+		LOGNOTICE("Rental ramp on proxy %d:%d: upstream diff rose %.0f -> %.0f (%ld s into the ramp, rental diff %"PRId64")",
+			  proxy->id, proxy->subid, r->last_diff, diff, (long)(now - r->start),
+			  r->floor);
+		r->last_rise = now;
+		r->last_diff = diff;
+	} else if (diff < r->last_diff) {
+		LOGNOTICE("Rental ramp on proxy %d:%d: upstream diff fell %.0f -> %.0f (%ld s into the ramp)",
+			  proxy->id, proxy->subid, r->last_diff, diff, (long)(now - r->start));
+		r->last_diff = diff;
+	}
+	if (diff >= (double)r->floor) {
+		LOGWARNING("Rental ramp on proxy %d:%d succeeded: upstream diff %.0f reached rental diff %"PRId64" after %ld s (started at %.0f)",
+			   proxy->id, proxy->subid, diff, r->floor, (long)(now - r->start),
+			   r->start_diff);
+		r->active = false;
+	}
+out:
+	pthread_mutex_unlock(&ramp_lock);
+}
+
+/* An upstream session ended (resubscribe): its diff is unknown until the
+ * upstream sends one, and the ramp is not evaluated meanwhile (the floor
+ * check needs diff_known, P-08). */
+static void rental_ramp_resubscribed(proxy_t *proxy)
+{
+	pthread_mutex_lock(&ramp_lock);
+	if (proxy->ramp.active)
+		LOGNOTICE("Rental ramp on proxy %d:%d paused: upstream subscribed again, waiting for its difficulty",
+			  proxy->id, proxy->subid);
+	pthread_mutex_unlock(&ramp_lock);
+}
+
+/* PPS Mais Brasil: the difficulty an unpinned rental should mine at on an
+ * upstream at updiff: the upstream diff once it is at or above the rental's
+ * floor (capped at maxdiff, never below the floor), the floor while the
+ * upstream is below it (ramp, or drop). Below the upstream diff a rental's
+ * shares between the two would be accepted, and billed by the marketplace,
+ * but never forwarded nor paid. */
+static int64_t rental_upstream_target(const stratum_instance_t *client, const double updiff)
+{
+	const int64_t floor = client->base_suggest_diff;
+	int64_t target;
+
+	if (updiff < (double)floor)
+		return floor;
+	target = (int64_t)updiff;
+	if (ckpool.maxdiff && target > ckpool.maxdiff)
+		target = ckpool.maxdiff;
+	if (target < floor)
+		target = floor;
+	return target;
+}
+
+/* PPS Mais Brasil: what a rental needs the upstream diff to be for its shares
+ * to be credited in full: its current diff, never less than its floor. */
+static int64_t rental_need(const stratum_instance_t *client)
+{
+	return MAX(client->diff, client->base_suggest_diff);
+}
+
+/* Seconds left in the cooldown after a ramp gave up on proxy, 0 when none. */
+static long rental_ramp_cooldown_left(proxy_t *proxy, const time_t now)
+{
+	long left = 0;
+
+	pthread_mutex_lock(&ramp_lock);
+	if (!proxy->ramp.active && now < proxy->ramp.cooldown_until)
+		left = proxy->ramp.cooldown_until - now;
+	pthread_mutex_unlock(&ramp_lock);
+	return left;
+}
+
 static void update_subscribe(const char *cmd)
 {
 	sdata_t *sdata = ckpool.sdata, *dsdata;
@@ -4031,6 +4232,7 @@ static void update_subscribe(const char *cmd)
 		dead_proxyid(sdata, id, subid, true, false);
 		proxy = old;
 		proxy->dead = false;
+		rental_ramp_resubscribed(proxy);
 	} else /* This is where all new proxies are created */
 		proxy = subproxy_by_id(sdata, id, subid);
 	proxy->global = global;
@@ -4403,6 +4605,8 @@ static void update_diff(const char *cmd)
 	yyjson_val *val;
 	yyjson_doc *doc;
 	proxy_t *proxy;
+	bool was_known;
+	int64_t need = 0;
 
 	if (unlikely(strlen(cmd) < 6)) {
 		LOGWARNING("Zero length string passed to update_diff");
@@ -4443,29 +4647,54 @@ static void update_diff(const char *cmd)
 
 	ck_wlock(&dsdata->workbase_lock);
 	old_diff = proxy->diff;
+	was_known = proxy->diff_known;
 	dsdata->current_workbase->diff = proxy->diff = diff;
 	proxy->diff_known = true;
 	next_blockid = dsdata->workbase_id + 1;
 	ck_wunlock(&dsdata->workbase_lock);
 
-	if (old_diff < diff)
-		return;
-
 	/* If the diff has dropped, iterate over all the clients and check
-	 * they're at or below the new diff, and update it if not. */
+	 * they're at or below the new diff, and update it if not. PPS Mais
+	 * Brasil: unpinned rentals follow the upstream diff both ways while it
+	 * is at or above their floor, and go back to their floor when it falls
+	 * below (rental_upstream_target). */
 	ck_rlock(&sdata->instance_lock);
 	HASH_ITER(hh, sdata->stratum_instances, client, tmp) {
 		if (client->proxyid != id)
 			continue;
 		if (client->subproxyid != subid)
 			continue;
+		if (client->rental_diff && client->base_suggest_diff && !client->pinned_diff) {
+			const int64_t target = rental_upstream_target(client, diff);
+
+			if (target == client->diff) {
+				need = MAX(need, rental_need(client));
+				continue;
+			}
+			LOGNOTICE("Rental client %s diff %"PRId64" -> %"PRId64" following upstream diff %.0f (rental floor %"PRId64")",
+				  client->identity, client->diff, target, diff,
+				  client->base_suggest_diff);
+			client->old_diff = client->diff;
+			client->diff_change_job_id = next_blockid;
+			client->diff = target;
+			stratum_send_diff(sdata, client);
+			need = MAX(need, rental_need(client));
+			continue;
+		}
+		if (old_diff < diff || client->diff <= diff) {
+			if (client->rental_diff && client->base_suggest_diff)
+				need = MAX(need, rental_need(client));
+			continue;
+		}
 		if (client->diff > diff) {
 			/* PPS Mais Brasil: rentals are never lowered below their
-			 * floor; add_submit drops them on their next share, and
-			 * until then parse_submit credits them at most the
-			 * upstream diff (I-13). */
-			if (client->rental_diff && client->base_suggest_diff > diff)
+			 * floor; add_submit ramps or drops them on their next
+			 * share, and until then parse_submit credits them at most
+			 * the upstream diff (I-13). */
+			if (client->rental_diff && client->base_suggest_diff > diff) {
+				need = MAX(need, rental_need(client));
 				continue;
+			}
 			/* Hand over at the next job like a vardiff change, so
 			 * shares on the jobs before it are credited at the lower
 			 * of the two (parse_submit) */
@@ -4476,6 +4705,8 @@ static void update_diff(const char *cmd)
 		}
 	}
 	ck_runlock(&sdata->instance_lock);
+
+	rental_ramp_diff(proxy, diff, was_known, need, time(NULL));
 }
 
 #if 0
@@ -8308,16 +8539,32 @@ static bool userlist_still_allows(const char *workername)
 /* PPS Mais Brasil (I-13): never above the upstream diff, at authorisation
  * and on a suggest_difficulty, as update_diff keeps it on every upstream
  * change; a d= pin, the highdiff floor, a worker pattern or a suggestion would
- * otherwise hold until the next upstream diff. A rental keeps its floor
- * (parse_submit credits it at most the upstream diff and add_submit drops
- * it). Nothing to do before the upstream sent a diff. Leaves old_diff and
- * the job-id handover to the caller. True when it lowered the diff. */
+ * otherwise hold until the next upstream diff. A rental keeps its floor while
+ * the upstream is below it (parse_submit credits it at most the upstream diff
+ * and add_submit ramps or drops it); at or above the floor an unpinned rental
+ * takes the upstream diff (rental_upstream_target), up or down. Nothing to do
+ * before the upstream sent a diff. Leaves old_diff and the job-id handover to
+ * the caller. True when it changed the diff. */
 static bool clamp_to_upstream_diff(stratum_instance_t *client)
 {
 	int64_t updiff;
 
-	if (!ckpool.proxy || !client->proxy || !client->proxy->diff_known || client->rental_diff)
+	if (!ckpool.proxy || !client->proxy || !client->proxy->diff_known)
 		return false;
+	if (client->rental_diff) {
+		int64_t target;
+
+		if (client->pinned_diff || !client->base_suggest_diff ||
+		    client->proxy->diff < (double)client->base_suggest_diff)
+			return false;
+		target = rental_upstream_target(client, client->proxy->diff);
+		if (target == client->diff)
+			return false;
+		LOGINFO("Rental client %s diff %"PRId64" -> upstream diff %"PRId64,
+			client->identity, client->diff, target);
+		client->diff = target;
+		return true;
+	}
 	updiff = client->proxy->diff;
 	if (updiff < 1)
 		updiff = 1;
@@ -8326,6 +8573,30 @@ static bool clamp_to_upstream_diff(stratum_instance_t *client)
 	LOGINFO("Client %s diff %"PRId64" above upstream diff %"PRId64", using the upstream diff",
 		client->identity, client->diff, updiff);
 	client->diff = updiff;
+	return true;
+}
+
+/* PPS Mais Brasil: after a rental ramp gave up on the client's upstream, and
+ * for its cooldown, a rental whose upstream diff is still below its need
+ * (rental_need) is refused at authorisation, before it mines a single share
+ * the marketplace would bill and the upstream would credit at a fraction.
+ * Only on a diff the upstream sent (P-08); with the ramp disabled rentals are
+ * dropped on their first share, as before the ramp. */
+static bool rental_refused_in_cooldown(stratum_instance_t *client)
+{
+	long left;
+
+	if (!ckpool.proxy || !client->rental_diff || !client->base_suggest_diff ||
+	    !client->proxy || !client->proxy->diff_known || !rental_ramp_enabled() ||
+	    client->proxy->diff >= (double)rental_need(client))
+		return false;
+	left = rental_ramp_cooldown_left(client->proxy, time(NULL));
+	if (!left)
+		return false;
+	LOGWARNING("Refusing rental client %s %s worker %s: upstream diff %.0f below rental diff %"PRId64" (floor %"PRId64") and the rental ramp on proxy %d:%d gave up; cooldown %ld s left",
+		   client->identity, client->address, client->workername,
+		   client->proxy->diff, rental_need(client), client->base_suggest_diff,
+		   client->proxy->id, client->proxy->subid, left);
 	return true;
 }
 
@@ -8438,6 +8709,12 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 
 	if (clamp_to_upstream_diff(client))
 		client->old_diff = client->diff;
+
+	if (rental_refused_in_cooldown(client)) {
+		*err_doc = yyjson_string("Upstream difficulty below the rental difficulty - try again later");
+		client->dropped = true;
+		goto out;
+	}
 
 	if (user->failed_authtime) {
 		time_t now_t = time(NULL);
@@ -8713,20 +8990,34 @@ static void add_submit_worker(stratum_instance_t *client, worker_instance_t *wor
 	/* PPS Mais Brasil: a rental (NiceHash, MRR, Braiins Hashpower) is billed
 	 * at its floor difficulty. When the upstream credits shares below that
 	 * floor, every rental share is paid at a fraction of what was bought.
-	 * Never take a rental below its floor in proxy mode: drop it instead, so
-	 * the rental fails over and stops being billed for work the upstream
-	 * will not pay for. */
+	 * Never take a rental below its floor in proxy mode. The upstream sets
+	 * its diff from the share rate it sees, so a rental dropped on its
+	 * first share keeps it low forever: ramp first (rental_ramp_share),
+	 * keeping the rental at its floor so the upstream sees its share rate
+	 * and raises its diff, and drop it, so the rental fails over, only when
+	 * the ramp is disabled, gives up, or is in its cooldown. */
 	/* Only on a diff the upstream actually sent: right after a (re)subscribe
 	 * the proxy diff is the startdiff placeholder until set_difficulty
 	 * arrives, and dropping on it would churn every rental (P-08). Until
-	 * the drop parse_submit credits at most the upstream diff (I-13). */
+	 * the drop or the end of the ramp parse_submit credits at most the
+	 * upstream diff (I-13). */
+	/* The need is the rental's own diff when above its floor (a d= pin):
+	 * the marketplace bills each share at it, so the ramp is over only once
+	 * the upstream credits that much. */
 	if (ckpool.proxy && client->rental_diff && client->base_suggest_diff &&
 	    client->proxy && client->proxy->diff_known &&
-	    network_diff < (double)client->base_suggest_diff) {
-		LOGWARNING("Dropping rental client %s: upstream diff %.0f below rental floor %"PRId64,
-			   client->identity, network_diff, client->base_suggest_diff);
-		connector_drop_reason(client, DR_OTHER);
-		return;
+	    network_diff < (double)rental_need(client)) {
+		const enum rental_ramp_verdict ramp =
+			rental_ramp_share(client->proxy, client->identity, network_diff,
+					  rental_need(client), now_t.tv_sec);
+
+		if (ramp != RAMP_KEEP) {
+			LOGWARNING("Dropping rental client %s: upstream diff %.0f below rental diff %"PRId64" (floor %"PRId64", %s)",
+				   client->identity, network_diff, rental_need(client),
+				   client->base_suggest_diff, rental_ramp_reason[ramp]);
+			connector_drop_reason(client, DR_OTHER);
+			return;
+		}
 	}
 
 	/* A difficulty pinned by the password is never re-targeted. Return
@@ -8766,6 +9057,13 @@ static void add_submit_worker(stratum_instance_t *client, worker_instance_t *wor
 		mindiff = client->suggest_diff;
 	else
 		mindiff = client->worker_instance->mindiff;
+
+	/* PPS Mais Brasil: vardiff never takes a rental below the upstream diff
+	 * (rental_upstream_target): its shares in between would be accepted,
+	 * and billed by the marketplace, but never forwarded nor paid. */
+	if (ckpool.proxy && client->rental_diff && client->proxy &&
+	    client->proxy->diff_known && network_diff > (double)mindiff)
+		mindiff = (int64_t)network_diff;
 
 	optimal = vardiff_target(dsps, client->diff, mindiff, ckpool.mindiff,
 				 ckpool.maxdiff, network_diff, &drr);
@@ -9226,6 +9524,13 @@ static double submission_diff(sdata_t *sdata, const stratum_instance_t *client, 
 	test_blocksolve(client, wb, swap, hash, ret, coinbase, cblen, nonce2, nonce, ntime32,
 			full_version ? 0 : version_field, stale);
 
+#ifdef CKPOOL_E2E_SHARE_DIFF_SCALE
+	/* Test builds only (testing/proxy_rental_ramp_e2e.py): every share is
+	 * worth this many times its real difficulty, so a Python miner can
+	 * produce shares at rental difficulties. Never defined in a release
+	 * build; block solves above use the real difficulty. */
+	ret *= (double)(CKPOOL_E2E_SHARE_DIFF_SCALE);
+#endif
 	return ret;
 }
 
