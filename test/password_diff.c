@@ -907,6 +907,62 @@ static void test_rental_follows_upstream(void)
 	ckpool.proxy = false;
 }
 
+/* PPS Mais Brasil: proxies for select_sdata(), built by hand: id 0 with its
+ * own connection (subid 0) and n recruited ones, each with work and room. */
+static proxy_t subs[4];
+static sdata_t subs_sdata[4], ckp_sd;
+static workbase_t subs_wb[4];
+
+static void setup_proxies(int n)
+{
+	int i;
+
+	memset(subs, 0, sizeof(subs));
+	memset(subs_sdata, 0, sizeof(subs_sdata));
+	memset(subs_wb, 0, sizeof(subs_wb));
+	memset(&ckp_sd, 0, sizeof(ckp_sd));
+	mutex_init(&ckp_sd.proxy_lock);
+	cklock_init(&ckp_sd.instance_lock);
+	ckpool.sdata = &ckp_sd;
+	ckpool.proxy = true;
+	for (i = 0; i <= n; i++) {
+		proxy_t *sub = &subs[i], *parent = &subs[0];
+
+		sub->subid = i;
+		sub->parent = parent;
+		sub->global = true;
+		sub->max_clients = 65536;
+		sub->sdata = &subs_sdata[i];
+		subs_sdata[i].subproxy = sub;
+		subs_sdata[i].current_workbase = &subs_wb[i];
+		HASH_ADD(sh, parent->subproxies, subid, sizeof(int), sub);
+	}
+	HASH_ADD_INT(ckp_sd.proxies, id, (&subs[0]));
+	ckp_sd.proxy = &subs[0];
+	queued_msgs = 0;
+	last_queued[0] = '\0';
+}
+
+/* A user without a proxy of its own (every user in -p mode) must not make the
+ * stratifier recruit a global subproxy: it did at every reconnect from a known
+ * address, leaking one idle upstream connection each time. */
+static void test_reconnect_recruits_nothing(void)
+{
+	int i;
+
+	setup_proxies(0);
+	for (i = 0; i < 50; i++) {
+		assert(select_sdata(&ckp_sd, 0) == &subs_sdata[0]);
+		assert(!select_sdata(&ckp_sd, 7));
+	}
+	assert(!queued_msgs);
+	/* Running out of room still recruits */
+	subs[0].clients = 65535;
+	assert(select_sdata(&ckp_sd, 0) == &subs_sdata[0]);
+	assert(queued_msgs == 1 && !strcmp(last_queued, "recruit=0:1"));
+	ckpool.proxy = false;
+}
+
 int main(void)
 {
 	ckpool.mindiff = POOL_MINDIFF;
@@ -937,6 +993,7 @@ int main(void)
 	test_ramp_need_is_client_diff();
 	test_ramp_cooldown_refuses_authorise();
 	test_rental_follows_upstream();
+	test_reconnect_recruits_nothing();
 	puts("password_diff: all OK");
 	return 0;
 }

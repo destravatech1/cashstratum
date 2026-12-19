@@ -6947,6 +6947,7 @@ static proxy_t *__best_subproxy(proxy_t *proxy)
 static sdata_t *select_sdata(sdata_t *ckp_sdata, const int userid)
 {
 	proxy_t *global, *proxy, *tmp, *best = NULL;
+	bool own_proxy = false;
 
 	if (!ckpool.proxy || ckpool.passthrough)
 		return ckp_sdata;
@@ -6961,11 +6962,20 @@ static sdata_t *select_sdata(sdata_t *ckp_sdata, const int userid)
 			continue;
 		if (proxy->userid > userid)
 			break;
+		own_proxy = true;
 		best = __best_subproxy(proxy);
 		if (best)
 			break;
 	}
 	mutex_unlock(&ckp_sdata->proxy_lock);
+
+	/* PPS Mais Brasil: this user has no proxy of its own, as no user has in
+	 * -p mode. That is not a lack of room: falling through with the global
+	 * proxy as best found no user headroom and recruited one more global
+	 * subproxy, never used, at every reconnect from a known address. The
+	 * caller keeps the global subproxy it already chose. */
+	if (userid && !own_proxy)
+		return NULL;
 
 	if (!best) {
 		if (!userid)

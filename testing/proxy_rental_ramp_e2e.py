@@ -19,6 +19,8 @@ Scenarios:
   max       upstream raises its diff slowly: the ramp gives up after
             rental_ramp_max.
   disabled  rental_ramp_max 0: dropped on its first share, as before.
+  reconnect 25 rental reconnects leave the number of upstream connections
+            where it was.
 
 Real share work at 500k is out of reach, so the daemon must be built with
 -DCKPOOL_E2E_SHARE_DIFF_SCALE=<SCALE> (see src/stratifier.c), which makes every
@@ -36,6 +38,7 @@ import atexit
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -52,15 +55,14 @@ TRUEDIFFONE = 0xFFFF << 208
 PREVHASH = bytes.fromhex("b9778c08465c523e4a59571a995a404caa1fc50c6b30a421e1e9d21dd2c1f1c3")
 COINB1 = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff1003a08601"
 COINB2 = "00000000ffffffff0100f2052a010000001976a914000102030405060708090a0b0c0d0e0f1011121388ac00000000"
-EXTRANONCE1 = "a1b2c3d4"
-UP_NONCE2 = 8                   # upstream extranonce2 size
-CLIENT_NONCE2 = 4               # proxy nonce2length: 4 per-client bytes
+EXTRANONCE1 = ""                # as Braiins: empty, with 6 bytes of extranonce2
+UP_NONCE2 = 6
 JOB_VERSION = 0x20000000
 JOB_NBITS = "1803a30c"
 JOB_NTIME = "6b000000"
 RENTAL_FLOOR = 500000
 RENTAL_HASHRATE = 7.27e15       # the NiceHash order in production
-SMALL_HASHRATE = 50e12          # a small non-rental miner on the same upstream
+SMALL_HASHRATE = 1e12           # a small non-rental miner on the same upstream
 
 RESULTS = []
 T0 = time.monotonic()
@@ -102,52 +104,31 @@ def scaled_diff(h):
 # Fake upstream with rate-based vardiff (Braiins-like)
 # ---------------------------------------------------------------------------
 
-class RateUpstream(object):
-    """policy: "rate"  retarget every `retarget` s toward `target_spm` accepted
-                       shares a minute, at most x`max_step` a step, powers of 2
-               "fixed" never change the diff
-               "slow"  x`slow_step` every `retarget` s whatever the rate"""
+class UpConn(object):
+    """One upstream connection: its own difficulty, vardiff window and counts."""
 
-    def __init__(self, port, start_diff=1024, policy="rate", retarget=15.0,
-                 target_spm=20.0, max_step=4.0, slow_step=1.25):
-        self.diff = float(start_diff)
-        self.policy, self.retarget = policy, retarget
-        self.target_spm, self.max_step, self.slow_step = target_spm, max_step, slow_step
-        self.lock = threading.Lock()
-        self.conn = None
+    def __init__(self, idx, sock, diff):
+        self.idx, self.sock = idx, sock
+        self.diff = float(diff)
+        self.diffs = [(ts(), self.diff)]
         self.window = 0
         self.accepted = []          # (t, diff, sdiff)
         self.rejected = 0
-        self.diffs = [(ts(), self.diff)]
         self.jobn = 0
-        self.stop = False
-        self.sock = socket.socket()
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", port))
-        self.sock.listen(4)
-        threading.Thread(target=self._accept, daemon=True).start()
-        threading.Thread(target=self._vardiff, daemon=True).start()
-
-    def close(self):
-        self.stop = True
-        for s in (self.sock, self.conn):
-            try:
-                s and s.close()
-            except OSError:
-                pass
+        self.ready = False
+        self.alive = True
+        self.lock = threading.Lock()
 
     def send(self, obj):
-        c = self.conn
-        if c:
-            try:
-                c.sendall((json.dumps(obj) + "\n").encode())
-            except OSError:
-                pass
+        try:
+            self.sock.sendall((json.dumps(obj) + "\n").encode())
+        except OSError:
+            pass
 
     def notify(self, clean):
         self.jobn += 1
         self.send({"id": None, "method": "mining.notify", "params": [
-            "j%d" % self.jobn, stratum_prevhash(), COINB1, COINB2, [],
+            "c%dj%d" % (self.idx, self.jobn), stratum_prevhash(), COINB1, COINB2, [],
             "%08x" % JOB_VERSION, JOB_NBITS, JOB_NTIME, clean]})
 
     def set_diff(self, d):
@@ -158,14 +139,50 @@ class RateUpstream(object):
         time.sleep(0.05)
         self.notify(False)
 
-    def _vardiff(self):
-        while not self.stop:
+
+class RateUpstream(object):
+    """Every connection has its own difficulty, as at Braiins.
+    policy: "rate"  retarget every `retarget` s toward `target_spm` accepted
+                       shares a minute, at most x`max_step` a step, powers of 2
+               "fixed" never change the diff
+               "slow"  x`slow_step` every `retarget` s whatever the rate"""
+
+    def __init__(self, port, start_diff=1024, policy="rate", retarget=15.0,
+                 target_spm=20.0, max_step=4.0, slow_step=1.25):
+        self.start_diff = start_diff
+        self.policy, self.retarget = policy, retarget
+        self.target_spm, self.max_step, self.slow_step = target_spm, max_step, slow_step
+        self.conns = []
+        self.stop = False
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.listen(64)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def close(self):
+        self.stop = True
+        for s in [self.sock] + [c.sock for c in self.conns]:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def established(self):
+        return sum(1 for c in self.conns if c.alive)
+
+    def top(self):
+        """The connection the rentals are on: the one with the highest diff."""
+        return max(self.conns, key=lambda c: max(d for _, d in c.diffs))
+
+    def _vardiff(self, c):
+        while not self.stop and c.alive:
             time.sleep(self.retarget)
-            if not self.conn or self.policy == "fixed":
+            if self.policy == "fixed" or not c.ready:
                 continue
-            with self.lock:
-                n, self.window = self.window, 0
-                cur = self.diff
+            with c.lock:
+                n, c.window = c.window, 0
+                cur = c.diff
             if self.policy == "slow":
                 new = cur * self.slow_step
             else:
@@ -175,27 +192,30 @@ class RateUpstream(object):
                 ratio = max(1.0 / self.max_step, min(self.max_step, spm / self.target_spm))
                 if 0.5 < ratio < 2.0:
                     continue
-                new = 2 ** round(__import__("math").log2(cur * ratio))
+                new = max(self.start_diff, 2 ** round(math.log2(cur * ratio)))
             if new != cur:
-                self.set_diff(new)
+                c.set_diff(new)
 
     def _accept(self):
         while not self.stop:
             try:
-                c, _ = self.sock.accept()
+                sock, _ = self.sock.accept()
             except OSError:
                 return
-            self.conn = c
+            c = UpConn(len(self.conns), sock, self.start_diff)
+            self.conns.append(c)
             threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+            threading.Thread(target=self._vardiff, args=(c,), daemon=True).start()
 
     def _serve(self, c):
         buf = b""
         while not self.stop:
             try:
-                data = c.recv(65536)
+                data = c.sock.recv(65536)
             except OSError:
-                return
+                data = b""
             if not data:
+                c.alive = False
                 return
             buf += data
             while b"\n" in buf:
@@ -206,45 +226,51 @@ class RateUpstream(object):
                     continue
                 method, rid = msg.get("method"), msg.get("id")
                 if method == "mining.configure":
-                    self.send({"id": rid, "result": None, "error": [20, "Unknown method", None]})
+                    c.send({"id": rid, "result": None, "error": [20, "Unknown method", None]})
                 elif method == "mining.subscribe":
-                    self.send({"id": rid, "error": None, "result": [
+                    c.send({"id": rid, "error": None, "result": [
                         [["mining.set_difficulty", "s"], ["mining.notify", "s"]], EXTRANONCE1, UP_NONCE2]})
                 elif method == "mining.authorize":
-                    self.send({"id": rid, "result": True, "error": None})
+                    c.send({"id": rid, "result": True, "error": None})
                     time.sleep(0.05)
-                    self.send({"id": None, "method": "mining.set_difficulty", "params": [self.diff]})
+                    c.send({"id": None, "method": "mining.set_difficulty", "params": [c.diff]})
                     time.sleep(0.05)
-                    self.notify(True)
-                elif method == "mining.suggest_difficulty":
-                    pass                     # ignored, as Braiins does
-                elif method == "mining.submit":
-                    p = msg.get("params", [])
-                    ok = False
-                    sd = 0.0
-                    try:
-                        h = sha256d(header_prefix(merkle_root(EXTRANONCE1, p[2]), p[3]) +
-                                    struct.pack("<I", int(p[4], 16)))
-                        sd = scaled_diff(h)
-                        with self.lock:
-                            ok = sd >= self.diff * 0.999
-                            d = self.diff
-                            if ok:
-                                self.window += 1
-                                self.accepted.append((ts(), d, sd))
-                            else:
-                                self.rejected += 1
-                    except (ValueError, IndexError, TypeError):
-                        pass
+                    c.notify(True)
+                    c.ready = True
+                elif method == "mining.submit":     # suggest_difficulty: ignored, as Braiins
+                    self._submit(c, rid, msg.get("params", []))
+
+    def _submit(self, c, rid, p):
+        ok = False
+        try:
+            # a job of another connection is unknown here
+            if p[1].startswith("c%dj" % c.idx):
+                sd = scaled_diff(sha256d(header_prefix(merkle_root(EXTRANONCE1, p[2]), p[3]) +
+                                         struct.pack("<I", int(p[4], 16))))
+                with c.lock:
+                    ok = sd >= c.diff * 0.999
                     if ok:
-                        self.send({"id": rid, "result": True, "error": None})
-                    else:
-                        self.send({"id": rid, "result": False, "error": [23, "Low difficulty share", None]})
+                        c.window += 1
+                        c.accepted.append((ts(), c.diff, sd))
+        except (ValueError, IndexError, TypeError):
+            pass
+        if not ok:
+            c.rejected += 1
+        c.send({"id": rid, "result": ok, "error": None if ok else [23, "Low difficulty share", None]})
 
 
 # ---------------------------------------------------------------------------
 # Fake miner (simulated hashrate, real hashing at hashrate / SCALE)
 # ---------------------------------------------------------------------------
+
+def hangup(s):
+    """close() alone leaves the descriptor open while the reader holds it."""
+    for fn in (lambda: s.shutdown(socket.SHUT_RDWR), s.close):
+        try:
+            fn()
+        except OSError:
+            pass
+
 
 class SimMiner(object):
     def __init__(self, port, useragent, user, hashrate, reconnect=False):
@@ -260,6 +286,7 @@ class SimMiner(object):
         self.accepted = 0
         self.rejected = 0
         self.stop = False
+        self.lost = False
         threading.Thread(target=self._run, daemon=True).start()
 
     def ev(self, text):
@@ -273,6 +300,7 @@ class SimMiner(object):
             except OSError:
                 pass
             if not self.reconnect or self.stop:
+                self.lost = True
                 return
             time.sleep(1.0)
 
@@ -321,12 +349,17 @@ class SimMiner(object):
             return state["replies"].get(nid[0])
 
         r = call("mining.subscribe", [self.useragent])
+        if not r or not isinstance(r.get("result"), list):
+            # no work for this client yet: a real miner reconnects
+            self.ev("subscribe refused")
+            hangup(s)
+            return
         state["enonce1"] = r["result"][1]
         r = call("mining.authorize", [self.user, "x"])
         if not r or r.get("result") is not True:
             self.refusals += 1
             self.ev("authorize refused: %s" % (r.get("error") if r else "no reply"))
-            s.close()
+            hangup(s)
             return
         self.ev("connected")
         n2 = 0
@@ -357,10 +390,7 @@ class SimMiner(object):
         if not self.stop:
             self.drops += 1
             self.ev("disconnected by the proxy")
-        try:
-            s.close()
-        except OSError:
-            pass
+        hangup(s)
 
     def close(self):
         self.stop = True
@@ -378,7 +408,7 @@ def free_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     p = s.getsockname()[1]
-    s.close()
+    hangup(s)
     return p
 
 
@@ -395,7 +425,6 @@ class Daemon(object):
             "proxy": [{"url": "127.0.0.1:%d" % up_port, "auth": "pool.e2e", "pass": "x"}],
             "serverurl": ["127.0.0.1:%d" % self.port],
             "mindiff": 1, "startdiff": 64, "maxdiff": 0,
-            "nonce2length": CLIENT_NONCE2,
             "update_interval": 30,
             "logdir": self.logdir,
             "rental_ramp_stall": ramp[0], "rental_ramp_max": ramp[1],
@@ -465,7 +494,7 @@ def setup(binary, ramp, tag, **up):
     upstream = RateUpstream(up_port, **up)
     CLEANUP.append(upstream.close)
     d = Daemon(binary, up_port, ramp, tag)
-    if not wait_for(lambda: upstream.conn is not None and upstream.jobn > 0, 30):
+    if not wait_for(lambda: any(c.ready for c in upstream.conns), 30):
         raise RuntimeError("upstream never subscribed")
     time.sleep(2)
     return upstream, d
@@ -474,8 +503,9 @@ def setup(binary, ramp, tag, **up):
 def timeline(d, up, miners, t0):
     print("  timeline (s since daemon start):")
     rows = []
-    for t, diff in up.diffs:
-        rows.append((t, "upstream set_difficulty %.0f" % diff))
+    for c in up.conns[:6]:
+        for t, diff in c.diffs:
+            rows.append((t, "upstream connection %d: set_difficulty %.0f" % (c.idx, diff)))
     for name, m in miners:
         for t, e in m.events:
             rows.append((t, "%s: %s" % (name, e)))
@@ -515,7 +545,7 @@ def run_success(binary):
           "drops %d connects %d" % (rental.drops, rental.connects))
     check("success: no ramp give-up", not d.log_lines("gave up|Dropping rental"))
     check("success: each upstream rise during the ramp logged", len(d.log_lines("upstream diff rose")) >= 3)
-    final_up = up.diffs[-1][1]
+    final_up = up.top().diffs[-1][1]
     check("success: upstream diff climbed past the floor", final_up >= RENTAL_FLOOR, "final %.0f" % final_up)
     rdiff = rental.diffs[-1][1] if rental.diffs else 0
     check("success: rental follows the upstream diff up", rdiff == final_up or rdiff >= RENTAL_FLOOR and rdiff >= final_up / 2,
@@ -528,7 +558,7 @@ def run_success(binary):
     check("success: no share credited above its own difficulty", not over)
     # Credited never above what the upstream pays: the credited diff of each
     # rental share is at most the upstream diff in force when it was sent.
-    max_up = max(dd for _, dd in up.diffs)
+    max_up = max(dd for _, dd in up.top().diffs)
     check("success: credited never above the upstream diff", all(s["diff"] <= max_up for s in rs))
     credited = sum(s["diff"] for s in rs)
     ramp = [s for s in rs if s["diff"] < RENTAL_FLOOR]
@@ -536,8 +566,9 @@ def run_success(binary):
           % (len(rs), len(ramp), sum(s["diff"] for s in ramp),
              (sum(s["diff"] for s in ramp) / (len(ramp) * RENTAL_FLOOR)) if ramp else 0, RENTAL_FLOOR,
              len(late), sum(s["diff"] for s in late)))
-    print("  upstream accepted %d, rejected %d; credited diff sum %.3g" % (len(up.accepted), up.rejected, credited))
-    check("success: upstream rejected nothing", up.rejected == 0, "rejected %d" % up.rejected)
+    accepted, rejected = sum(len(c.accepted) for c in up.conns), sum(c.rejected for c in up.conns)
+    print("  upstream accepted %d, rejected %d; credited diff sum %.3g" % (accepted, rejected, credited))
+    check("success: upstream rejected nothing", rejected == 0, "rejected %d" % rejected)
     check("success: small miner kept mining", small.drops == 0 and small.accepted > 0,
           "accepted %d drops %d" % (small.accepted, small.drops))
     d.stop()
@@ -592,7 +623,25 @@ def run_disabled(binary):
     d.stop()
 
 
-SCENARIOS = [("success", run_success), ("stall", run_stall), ("max", run_max), ("disabled", run_disabled)]
+def run_reconnect(binary):
+    print("== reconnect: rental reconnects do not grow the upstream connections")
+    n = 25
+    up, d = setup(binary, (600, 900, 1800), "reconn", start_diff=1024, policy="fixed")
+    seen = []
+    for i in range(n):
+        m = SimMiner(d.port, "NiceHash/1.0.0", "clienteteste.rig1", RENTAL_HASHRATE)
+        # long enough to authorise and mine, so the proxy records the session
+        wait_for(lambda: m.accepted > 0 or m.lost, 10)
+        m.close()
+        time.sleep(0.6)
+        seen.append(up.established())
+    print("  upstream connections after each reconnect: %s" % seen)
+    check("reconnect: at most 2 upstream connections after %d rental reconnects" % n,
+          max(seen) <= 2, "max %d" % max(seen))
+    d.stop()
+
+
+SCENARIOS = [("reconnect", run_reconnect), ("success", run_success), ("stall", run_stall), ("max", run_max), ("disabled", run_disabled)]
 
 
 def main():
