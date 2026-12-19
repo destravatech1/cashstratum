@@ -219,6 +219,13 @@ sv2_interop_responder_SOURCES = sv2_interop_responder.c \
 	$(top_srcdir)/src/sv2_noise.c
 sv2_interop_responder_LDADD = $(top_builddir)/src/libckpool.a @SV2_LIBS@
 sv2_interop_responder_CPPFLAGS = $(AM_CPPFLAGS) -DHAVE_SV2
+# Noise front end of the fake SV2 pool of testing/proxy_rental_sv2_e2e.py
+check_PROGRAMS += sv2_noise_bridge
+sv2_noise_bridge_SOURCES = sv2_noise_bridge.c \
+	$(top_srcdir)/src/sv2_conn.c \
+	$(top_srcdir)/src/sv2_noise.c
+sv2_noise_bridge_LDADD = $(top_builddir)/src/libckpool.a @SV2_LIBS@
+sv2_noise_bridge_CPPFLAGS = $(AM_CPPFLAGS) -DHAVE_SV2
 # Standard channel mining client for testing/sv2-regtest-e2e.sh, which builds
 # it on demand. It needs a running daemon, so it is never listed in TESTS.
 check_PROGRAMS += sv2_miner
