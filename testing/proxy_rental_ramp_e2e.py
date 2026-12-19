@@ -297,6 +297,8 @@ class SimMiner(object):
         self.accepted = 0
         self.rejected = 0
         self.stop = False
+        self.paused = False     # connected but not hashing
+        self.moved = None       # times it obeyed client.reconnect, None to ignore it
         self.lost = False
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -332,6 +334,11 @@ class SimMiner(object):
                     state["diff"] = float(m["params"][0])
                     with self.lock:
                         self.diffs.append((ts(), state["diff"]))
+                elif m.get("method") == "client.reconnect" and self.moved is not None:
+                    self.moved += 1
+                    state["moved"] = True
+                    self.ev("told to reconnect")
+                    break
                 elif m.get("method") == "mining.notify":
                     state["job"] = m["params"]
                 elif m.get("id") is not None:
@@ -379,7 +386,7 @@ class SimMiner(object):
         while not self.stop and state["alive"]:
             t_start = time.monotonic()
             job, diff = state["job"], state["diff"]
-            if not job or not diff:
+            if not job or not diff or self.paused:
                 time.sleep(0.05)
                 continue
             n2 += 1
@@ -400,7 +407,7 @@ class SimMiner(object):
             want = batch / self.hps
             if want > spent:
                 time.sleep(want - spent)
-        if not self.stop:
+        if not self.stop and not state.get("moved"):
             self.drops += 1
             self.ev("disconnected by the proxy")
         hangup(s)

@@ -51,6 +51,13 @@ bool unsafe_yyjson_val_pool_grow(yyjson_val_pool *pool, const yyjson_alc *alc,
 	abort();
 }
 
+void _queue_proc(proc_instance_t *pi, const char *msg, const char *file,
+		 const char *func, const int line)
+{
+	(void)pi; (void)msg; (void)file; (void)func; (void)line;
+	abort();
+}
+
 #ifdef HAVE_SV2
 double sv2_strat_set_instance_diff(int64_t instance_id, double diff)
 {

@@ -37,6 +37,15 @@ void _queue_proc(proc_instance_t __maybe_unused *pi, const char *msg,
 void sv2_jdc_template_put(struct sv2_jdc_template __maybe_unused *t) {}
 void sv2_jdc_pool_tip_clear(int __maybe_unused proxy_id) {}
 void sv2_noise_session_free(sv2_noise_session_t __maybe_unused *s) {}
+/* Nothing is sent to an SV2 upstream here */
+void sv2_jdc_solved(const struct sv2_jdc_solution __maybe_unused *sol) { abort(); }
+struct sv2_jdc_template *sv2_jdc_template_ref(struct sv2_jdc_template *t) { return t; }
+bool sv2_noise_encrypt_frame(sv2_noise_session_t __maybe_unused *s, const uint8_t __maybe_unused *plain,
+			     size_t __maybe_unused plainlen, uint8_t __maybe_unused **out,
+			     size_t __maybe_unused *outlen)
+{
+	abort();
+}
 #endif
 
 /* parse_method() can answer the upstream (ping, get_version); not here */

@@ -41,6 +41,13 @@
 /* The daemon defines this in ckpool.c, which this test does not link. */
 ckpool_t ckpool;
 
+void _queue_proc(proc_instance_t __maybe_unused *pi, const char __maybe_unused *msg,
+		 const char __maybe_unused *file, const char __maybe_unused *func,
+		 const int __maybe_unused line)
+{
+	abort();
+}
+
 static void require(bool condition, const char *message)
 {
 	if (!condition) {
