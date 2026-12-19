@@ -515,6 +515,16 @@ struct proxy_base {
 	bool diff_known;
 	/* PPS Mais Brasil: rental ramp on this upstream, under ramp_lock. */
 	rental_ramp_t ramp;
+	/* On a parent: the ramp of its last rental subproxy that died, for the
+	 * next one to carry on from. Under ramp_lock. */
+	rental_ramp_t ramp_saved;
+	/* PPS Mais Brasil: who this upstream connection is for, so a rental
+	 * raising its difficulty never takes a small miner along. Each is set
+	 * at the first client of its kind and lasts as long as the subproxy;
+	 * never both. Protected by the ckpool sdata proxy_lock. */
+	bool rental;	/* rentals only (never subid 0) */
+	bool general;	/* everyone else */
+	time_t rental_recruit; /* On a parent: last subproxy asked for rentals */
 };
 
 typedef struct session session_t;
@@ -3525,6 +3535,10 @@ static void set_proxy_prio(sdata_t *sdata, proxy_t *proxy, const int priority)
 		check_userproxies(sdata, proxy, proxy->userid);
 }
 
+/* PPS Mais Brasil: rental ramp (see rental_ramp_t). Guards every proxy's
+ * ramp: taken from share threads and from update_diff/update_subscribe. */
+static pthread_mutex_t ramp_lock = PTHREAD_MUTEX_INITIALIZER;
+
 /* Free client slots on one proxy. max_clients can be INT64_MAX/2 when
  * enonce1varlen >= 8; never return a negative free count. */
 static int64_t proxy_free_slots(const proxy_t *proxy)
@@ -3545,7 +3559,8 @@ static void add_headroom(int64_t *headroom, int64_t add)
 		*headroom += add;
 }
 
-/* Set proxy to the current proxy and calculate how much headroom it has */
+/* Set proxy to the current proxy and calculate how much headroom it has, not
+ * counting the subproxies reserved for rentals */
 static int64_t current_headroom(sdata_t *sdata, proxy_t **proxy)
 {
 	proxy_t *subproxy, *tmp;
@@ -3556,7 +3571,7 @@ static int64_t current_headroom(sdata_t *sdata, proxy_t **proxy)
 	if (!*proxy)
 		goto out_unlock;
 	HASH_ITER(sh, (*proxy)->subproxies, subproxy, tmp) {
-		if (subproxy->dead)
+		if (subproxy->dead || subproxy->rental)
 			continue;
 		add_headroom(&headroom, proxy_free_slots(subproxy));
 	}
@@ -3652,13 +3667,15 @@ static void reconnect_global_clients(sdata_t *sdata)
 		generator_recruit(proxy->id, -headroom);
 }
 
+/* A subproxy reserved for rentals does not keep a proxy alive: the other
+ * miners could not use it and would never fail over. */
 static bool __subproxies_alive(proxy_t *proxy)
 {
 	proxy_t *subproxy, *tmp;
 	bool alive = false;
 
 	HASH_ITER(sh, proxy->subproxies, subproxy, tmp) {
-		if (!subproxy->dead) {
+		if (!subproxy->dead && !subproxy->rental) {
 			alive = true;
 			break;
 		}
@@ -3740,6 +3757,23 @@ static void check_proxy(sdata_t *sdata, proxy_t *proxy)
 		check_userproxies(sdata, proxy, proxy->userid);
 }
 
+/* PPS Mais Brasil: the connection the rentals were on is gone. Keep its ramp
+ * for the next one, so a dropped connection does not end a cooldown early or
+ * restart rental_ramp_max, and ask for a replacement now so it is ready when
+ * the rentals come back. Only once per connection: a replacement that never
+ * served a rental is not replaced in turn. */
+static void rental_subproxy_died(proxy_t *proxy)
+{
+	proxy_t *parent = proxy->parent;
+
+	pthread_mutex_lock(&ramp_lock);
+	parent->ramp_saved = proxy->ramp;
+	pthread_mutex_unlock(&ramp_lock);
+	LOGNOTICE("Rental subproxy %d:%d died, asking for another", proxy->id, proxy->subid);
+	__atomic_store_n(&parent->rental_recruit, time(NULL), __ATOMIC_RELAXED);
+	generator_recruit(proxy->id, 1);
+}
+
 static void dead_proxyid(sdata_t *sdata, const int id, const int subid, const bool replaced, const bool deleted)
 {
 	stratum_instance_t *client, *tmp;
@@ -3749,6 +3783,8 @@ static void dead_proxyid(sdata_t *sdata, const int id, const int subid, const bo
 
 	proxy = existing_subproxy(sdata, id, subid);
 	if (proxy) {
+		if (proxy->rental && !proxy->dead && !replaced && !deleted)
+			rental_subproxy_died(proxy);
 		proxy->dead = true;
 		proxy->deleted = deleted;
 		if (!replaced && proxy->global)
@@ -3993,10 +4029,6 @@ static void update_vmask(const char *cmd)
 	version_grant_changed(sdata, proxy, old, grant);
 }
 
-/* PPS Mais Brasil: rental ramp (see rental_ramp_t). Guards every proxy's
- * ramp: taken from share threads and from update_diff/update_subscribe. */
-static pthread_mutex_t ramp_lock = PTHREAD_MUTEX_INITIALIZER;
-
 enum rental_ramp_verdict {
 	RAMP_KEEP,	/* ramping: keep the rental mining */
 	RAMP_OFF,	/* ramp disabled in the config: drop */
@@ -4135,23 +4167,20 @@ static void rental_ramp_resubscribed(proxy_t *proxy)
 
 /* PPS Mais Brasil: the difficulty an unpinned rental should mine at on an
  * upstream at updiff: the upstream diff once it is at or above the rental's
- * floor (capped at maxdiff, never below the floor), the floor while the
- * upstream is below it (ramp, or drop). Below the upstream diff a rental's
- * shares between the two would be accepted, and billed by the marketplace,
- * but never forwarded nor paid. */
+ * floor, the floor while the upstream is below it (ramp, or drop). Below the
+ * upstream diff only the shares that reach it are forwarded, each worth the
+ * upstream diff in its verdict line: the same on average, but with more
+ * variance, and only for a consumer that credits the verdict's diff rather
+ * than the share line's. At the upstream diff every billed share is forwarded
+ * and worth what was billed, so maxdiff does not cap it. maxdiff still bounds
+ * floors, d= pins and suggestions. */
 static int64_t rental_upstream_target(const stratum_instance_t *client, const double updiff)
 {
 	const int64_t floor = client->base_suggest_diff;
-	int64_t target;
 
 	if (updiff < (double)floor)
 		return floor;
-	target = (int64_t)updiff;
-	if (ckpool.maxdiff && target > ckpool.maxdiff)
-		target = ckpool.maxdiff;
-	if (target < floor)
-		target = floor;
-	return target;
+	return MIN(updiff, 1e18);
 }
 
 /* PPS Mais Brasil: what a rental needs the upstream diff to be for its shares
@@ -6923,7 +6952,7 @@ static proxy_t *__best_subproxy(proxy_t *proxy)
 	HASH_ITER(sh, proxy->subproxies, subproxy, tmp) {
 		int64_t subproxy_headroom;
 
-		if (subproxy->dead)
+		if (subproxy->dead || subproxy->rental)
 			continue;
 		if (!subproxy->sdata->current_workbase)
 			continue;
@@ -6937,6 +6966,85 @@ static proxy_t *__best_subproxy(proxy_t *proxy)
 		if (best)
 			break;
 	}
+	if (best)
+		best->general = true;
+	return best;
+}
+
+/* Least seconds between two requests for a rental subproxy: the generator
+ * connects, subscribes and authorises before the stratifier sees it. */
+#define RENTAL_RECRUIT_SECS	10
+/* The same while one has subscribed but has no work yet, in case it never
+ * gets any */
+#define RENTAL_COMING_SECS	60
+
+/* Carry the ramp of the last rental subproxy over to the one replacing it.
+ * Need to hold sdata->proxy_lock. */
+static void __inherit_ramp(proxy_t *subproxy, const time_t now)
+{
+	rental_ramp_t *r = &subproxy->ramp;
+
+	pthread_mutex_lock(&ramp_lock);
+	*r = subproxy->parent->ramp_saved;
+	memset(&subproxy->parent->ramp_saved, 0, sizeof(rental_ramp_t));
+	if (r->active) {
+		/* A new upstream session: as after a resubscribe */
+		r->last_rise = now;
+		r->last_diff = subproxy->diff;
+	}
+	pthread_mutex_unlock(&ramp_lock);
+}
+
+/* PPS Mais Brasil: the subproxy of the active global proxy for a rental. The
+ * upstream sets one difficulty per connection, and a rental takes it to where
+ * a small miner sharing the connection would find a share a day, so rentals
+ * have a connection of their own: the one already reserved for them, else a
+ * recruited one nobody has used, reserved now. NULL when neither is ready yet;
+ * one is then asked for, unless one is already on its way, and the rental is
+ * asked to come back rather than placed with the other miners. */
+static proxy_t *rental_subproxy(sdata_t *ckp_sdata)
+{
+	proxy_t *global, *subproxy, *tmp, *best = NULL, *idle = NULL;
+	const time_t now = time(NULL);
+	bool coming = false;
+	int recruit_id = -1;
+
+	mutex_lock(&ckp_sdata->proxy_lock);
+	global = ckp_sdata->proxy;
+	if (!global)
+		goto out_unlock;
+	HASH_ITER(sh, global->subproxies, subproxy, tmp) {
+		if (subproxy->dead || subproxy->general || !subproxy->subid)
+			continue;
+		if (!subproxy->sdata->current_workbase) {
+			coming = true;
+			continue;
+		}
+		if (proxy_free_slots(subproxy) < 1)
+			continue;
+		if (subproxy->rental) {
+			best = subproxy;
+			break;
+		}
+		if (!idle)
+			idle = subproxy;
+	}
+	if (!best && idle) {
+		best = idle;
+		best->rental = true;
+		__inherit_ramp(best, now);
+		LOGNOTICE("Subproxy %d:%d reserved for rentals", best->id, best->subid);
+	}
+	if (!best && now - __atomic_load_n(&global->rental_recruit, __ATOMIC_RELAXED) >=
+	    (coming ? RENTAL_COMING_SECS : RENTAL_RECRUIT_SECS)) {
+		__atomic_store_n(&global->rental_recruit, now, __ATOMIC_RELAXED);
+		recruit_id = global->id;
+	}
+out_unlock:
+	mutex_unlock(&ckp_sdata->proxy_lock);
+
+	if (recruit_id != -1)
+		generator_recruit(recruit_id, 1);
 	return best;
 }
 
@@ -7255,6 +7363,24 @@ static void apply_useragent_diff(stratum_instance_t *client)
 		  pattern, client->useragent, client->identity, diff);
 }
 
+/* Whether apply_useragent_diff() will make this subscriber a rental: its
+ * upstream connection is chosen, and fixed by its enonce1, before that. */
+static bool subscribes_as_rental(yyjson_mut_val *params_val)
+{
+	const char *pattern = NULL, *buf;
+	char *agent;
+	bool ret;
+
+	buf = yyjson_mut_get_str(yyjson_mut_arr_get(params_val, 0));
+	if (!buf || !*buf)
+		return false;
+	/* Match what is stored, not what was sent: it may be cut short */
+	agent = strdup_client_str(buf);
+	ret = useragent_diff_match(agent, &pattern) > 0;
+	free(agent);
+	return ret;
+}
+
 static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t client_id,
 				       yyjson_mut_val *params_val)
 {
@@ -7271,7 +7397,18 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 		return yyjson_string("params not an array");
 	}
 
-	sdata = select_sdata(ckp_sdata, 0);
+	if (ckpool.proxy && !ckpool.passthrough && subscribes_as_rental(params_val)) {
+		proxy_t *subproxy = rental_subproxy(ckp_sdata);
+
+		if (!subproxy) {
+			LOGNOTICE("Rental client %s %s asked to retry: no upstream connection for rentals ready yet",
+				  client->identity, client->address);
+			stratum_send_message(ckp_sdata, client, "Pool Initialising");
+			return yyjson_string("Initialising");
+		}
+		sdata = subproxy->sdata;
+	} else
+		sdata = select_sdata(ckp_sdata, 0);
 	if (unlikely(!ckpool.node && (!sdata || !sdata->current_workbase))) {
 		LOGWARNING("Failed to provide subscription due to no %s", sdata ? "current workbase" : "sdata");
 		stratum_send_message(ckp_sdata, client, "Pool Initialising");
@@ -7359,8 +7496,8 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 
 	client->sdata = sdata;
 	if (ckpool.proxy) {
-		LOGINFO("Current %d, selecting proxy %d:%d for client %s", ckp_sdata->proxy->id,
-			sdata->subproxy->id, sdata->subproxy->subid, client->identity);
+		LOGINFO("Selecting proxy %d:%d for client %s", sdata->subproxy->id,
+			sdata->subproxy->subid, client->identity);
 	}
 
 	if (!old_match) {
@@ -9036,6 +9173,14 @@ static void add_submit_worker(stratum_instance_t *client, worker_instance_t *wor
 	if (client->pinned_diff)
 		return;
 
+	/* PPS Mais Brasil: nor is a rental in proxy mode. Its difficulty is the
+	 * upstream's, which update_diff follows (rental_upstream_target), and
+	 * while that is below its need it stays where it is: raising it would
+	 * slow the share rate the upstream has to see to raise its own, and
+	 * move the goal of the ramp away. */
+	if (ckpool.proxy && client->rental_diff && client->proxy)
+		return;
+
 	client->ssdc++;
 	bdiff = sane_tdiff(&now_t, &client->first_share);
 	tdiff = sane_tdiff(&now_t, &client->ldc);
@@ -9067,13 +9212,6 @@ static void add_submit_worker(stratum_instance_t *client, worker_instance_t *wor
 		mindiff = client->suggest_diff;
 	else
 		mindiff = client->worker_instance->mindiff;
-
-	/* PPS Mais Brasil: vardiff never takes a rental below the upstream diff
-	 * (rental_upstream_target): its shares in between would be accepted,
-	 * and billed by the marketplace, but never forwarded nor paid. */
-	if (ckpool.proxy && client->rental_diff && client->proxy &&
-	    client->proxy->diff_known && network_diff > (double)mindiff)
-		mindiff = (int64_t)network_diff;
 
 	optimal = vardiff_target(dsps, client->diff, mindiff, ckpool.mindiff,
 				 ckpool.maxdiff, network_diff, &drr);

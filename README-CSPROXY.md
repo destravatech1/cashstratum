@@ -69,16 +69,18 @@ whenever the upstream difficulty drops, with the usual job-id handover. Rentals
 (`useragent_diff`) keep their floor while the upstream difficulty is below it (see the
 ramp below), and only on a difficulty the upstream actually sent, not on the `startdiff`
 placeholder right after a (re)subscribe. Once the upstream difficulty is at or above a
-rental's floor, an unpinned rental mines at exactly the upstream difficulty (capped at
-`maxdiff`), up or down, with the job-id handover: below it its shares between the two would
-be accepted, and billed by the marketplace, but never forwarded nor paid. Other miners are
+rental's floor, an unpinned rental mines at exactly the upstream difficulty, up or down and
+above `maxdiff` if need be, with the job-id handover (local vardiff never moves a rental): below it its shares between the two would
+be accepted, and billed by the marketplace, but not forwarded; the ones forwarded are worth
+the upstream difficulty in the verdict line, so the sum is the same on average but not share
+by share, and not for a consumer that credits the share line's `diff`. Other miners are
 not raised: a share of theirs below the upstream difficulty is accepted and not forwarded
 (verdict `forwarded:false`), as before.
 
 ### Rental ramp
 
 An upstream such as Braiins sets our difficulty from the share **rate** on its connection
-(it ignores `suggest_difficulty` and `d=`), and every client shares that one connection. A
+(it ignores `suggest_difficulty` and `d=`), and without the ramp a
 rental dropped on its first share keeps the rate, and so the upstream difficulty, low
 forever. Instead, when a rental share arrives while the upstream difficulty is below the
 rental's need (its current difficulty, at least its floor; a `d=` pin above the floor
@@ -101,6 +103,24 @@ start. A ramp with no rental share for `rental_ramp_stall` seconds is forgotten 
 cooldown). Logged at warning: `Rental ramp started`, `succeeded`, `gave up` (with the
 reason and the cooldown), `Refusing rental client`; at notice: each upstream rise or fall
 during the ramp, and each rental difficulty change that follows the upstream.
+
+Rentals have an upstream connection of their own (a subproxy `0:N`, N > 0), shared by all of
+them and never used by other miners: the upstream sets one difficulty per connection, and
+where a rental takes it a small miner would find a share every few hours. It is opened when
+the first rental connects; that rental is asked to retry (`Pool Initialising`) for the
+second or so it takes. It is then kept, and replaced if it drops, with its ramp timers and
+cooldown carried over. It does not count as room for other miners, nor keep an upstream from
+failing over. Shares of rentals carry its `subproxyid`. All ramp state is per connection.
+Only the global proxies are split this way: in `-u` mode a user's own upstream is not.
+
+NiceHash (SHA256AsicBoost, December 2026) accepts 500000 as the initial difficulty but expects
+at least 1000000 while working, and the built-in floor is 500000. For an order that may sit
+at its floor for a whole ramp set the floor to 1000000. `useragent_diff` replaces the whole
+built-in table, so list every service:
+`"useragent_diff" : {"nicehash" : 1000000, "miningrigrentals" : 1000000, "mrr-hash" : 1000000, "braiins/hashpower" : 1000000}`.
+Do not pin a rental high with `d=`: at `d=10000000` the upstream sees a twentieth of the share
+rate it would see at 500000, so the ramp is slower or never starts to rise, and each share is
+billed at 10000000 meanwhile. A pin does not follow the upstream up either.
 
 ### Fail-closed upstream work
 

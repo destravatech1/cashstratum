@@ -13,6 +13,13 @@ Scenarios:
   success   upstream vardiff climbs while the rental mines at its floor; the
             ramp ends with success, the rental is never dropped, follows the
             upstream diff upward, and its credited diff reaches the floor.
+            The small miner keeps its own upstream connection, its low diff
+            and its credit throughout.
+  success1m the same with a floor of 1000000 (NiceHash min_diff_working).
+  maxdiff   an upstream aiming at 5 shares a minute settles above maxdiff:
+            rentals follow it there, and credited/billed stays about 1.
+  pinned5, pinned20  a rental pinned with d=10000000, upstream aiming at 5
+            and at 20 shares a minute, for comparison.
   stall     upstream never raises its diff: the ramp gives up after
             rental_ramp_stall, the rental is dropped, and while the cooldown
             lasts a reconnecting rental is refused at authorisation.
@@ -114,6 +121,7 @@ class UpConn(object):
         self.window = 0
         self.accepted = []          # (t, diff, sdiff)
         self.rejected = 0
+        self.rejects = []           # (t, job, sdiff, diff)
         self.jobn = 0
         self.ready = False
         self.alive = True
@@ -241,7 +249,7 @@ class RateUpstream(object):
                     self._submit(c, rid, msg.get("params", []))
 
     def _submit(self, c, rid, p):
-        ok = False
+        ok, sd = False, 0.0
         try:
             # a job of another connection is unknown here
             if p[1].startswith("c%dj" % c.idx):
@@ -256,6 +264,7 @@ class RateUpstream(object):
             pass
         if not ok:
             c.rejected += 1
+            c.rejects.append((ts(), p[1], sd, c.diff, "latest job %d" % c.jobn))
         c.send({"id": rid, "result": ok, "error": None if ok else [23, "Low difficulty share", None]})
 
 
@@ -273,9 +282,11 @@ def hangup(s):
 
 
 class SimMiner(object):
-    def __init__(self, port, useragent, user, hashrate, reconnect=False):
+    def __init__(self, port, useragent, user, hashrate, reconnect=False, password="x"):
         self.port, self.useragent, self.user = port, useragent, user
         self.hps = hashrate / SCALE
+        self.password = password
+        self.billed = []        # (t, diff we had set) of every accepted share
         self.reconnect = reconnect
         self.lock = threading.Lock()
         self.events = []        # (t, text)
@@ -308,7 +319,7 @@ class SimMiner(object):
         s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
         s.settimeout(None)
         self.connects += 1
-        state = {"diff": None, "job": None, "enonce1": None, "replies": {}, "alive": True}
+        state = {"diff": None, "job": None, "enonce1": None, "replies": {}, "alive": True, "sent": {}}
         f = s.makefile("rb")
 
         def reader():
@@ -329,6 +340,7 @@ class SimMiner(object):
                         with self.lock:
                             if m.get("result") is True:
                                 self.accepted += 1
+                                self.billed.append(state["sent"].get(m["id"], (0, 0)))
                             else:
                                 self.rejected += 1
             state["alive"] = False
@@ -355,7 +367,7 @@ class SimMiner(object):
             hangup(s)
             return
         state["enonce1"] = r["result"][1]
-        r = call("mining.authorize", [self.user, "x"])
+        r = call("mining.authorize", [self.user, self.password])
         if not r or r.get("result") is not True:
             self.refusals += 1
             self.ev("authorize refused: %s" % (r.get("error") if r else "no reply"))
@@ -377,6 +389,7 @@ class SimMiner(object):
                 h = sha256d(pre + struct.pack("<I", nonce))
                 if scaled_diff(h) >= diff:
                     nid[0] += 1
+                    state["sent"][nid[0]] = (ts(), diff)
                     try:
                         s.sendall((json.dumps({"id": nid[0], "method": "mining.submit", "params": [
                             self.user, job[0], nonce2, job[7], "%08x" % nonce]}) + "\n").encode())
@@ -413,7 +426,7 @@ def free_port():
 
 
 class Daemon(object):
-    def __init__(self, binary, up_port, ramp, tag):
+    def __init__(self, binary, up_port, ramp, tag, extra=None):
         self.workdir = tempfile.mkdtemp(prefix="ramp-%s-" % tag)
         self.port = free_port()
         self.name = "ramp%d" % self.port
@@ -430,6 +443,7 @@ class Daemon(object):
             "rental_ramp_stall": ramp[0], "rental_ramp_max": ramp[1],
             "rental_ramp_cooldown": ramp[2],
         }
+        conf.update(extra or {})
         conf_path = os.path.join(self.workdir, "proxy.conf")
         with open(conf_path, "w") as f:
             json.dump(conf, f)
@@ -489,11 +503,11 @@ def wait_for(pred, timeout):
     return pred()
 
 
-def setup(binary, ramp, tag, **up):
+def setup(binary, ramp, tag, conf=None, **up):
     up_port = free_port()
     upstream = RateUpstream(up_port, **up)
     CLEANUP.append(upstream.close)
-    d = Daemon(binary, up_port, ramp, tag)
+    d = Daemon(binary, up_port, ramp, tag, conf)
     if not wait_for(lambda: any(c.ready for c in upstream.conns), 30):
         raise RuntimeError("upstream never subscribed")
     time.sleep(2)
@@ -523,55 +537,118 @@ def timeline(d, up, miners, t0):
         print("    log: ... %d more" % (len(lines) - 40))
 
 
-def rental_shares(d, user_prefix):
-    return [s for s in d.shares() if s.get("workername", "").startswith(user_prefix) and s.get("result")]
-
-
-def run_success(binary):
-    print("== success: rate-based upstream climbs past the rental floor")
-    up, d = setup(binary, (60, 300, 120), "ok", start_diff=1024, policy="rate", retarget=15.0)
+def run_success(binary, tag="success", floor=RENTAL_FLOOR, conf=None, spm=20.0, settle=60, above=0):
+    print("== %s: rate-based upstream climbs past the rental floor %d; a 1 TH/s miner beside it" % (tag, floor))
+    up, d = setup(binary, (60, 300, 120), tag, conf, start_diff=1024, policy="rate", retarget=15.0, target_spm=spm)
     t0 = d.t_start
     small = SimMiner(d.port, "cgminer/4.12", "small.rig1", SMALL_HASHRATE)
-    rental = SimMiner(d.port, "NiceHash/1.0.0", "clienteteste.rig1", RENTAL_HASHRATE)
-    CLEANUP.extend([small.close, rental.close])
+    half = RENTAL_HASHRATE / 2            # two rigs of the same order
+    rental = SimMiner(d.port, "NiceHash/1.0.0", "clienteteste.rig1", half, reconnect=True)
+    rental2 = SimMiner(d.port, "NiceHash/1.0.0", "clienteteste.rig2", half, reconnect=True)
+    CLEANUP.extend([small.close, rental.close, rental2.close])
     ok = wait_for(lambda: d.log_lines("Rental ramp on proxy .* succeeded"), 240)
-    check("success: ramp reached the floor", ok)
-    time.sleep(60)                        # let the upstream settle
-    rental.close()
-    small.close()
+    check("%s: ramp reached the rental diff" % tag, ok)
+    time.sleep(settle)                    # let the upstream settle
+    timeline(d, up, [("rental", rental), ("rental2", rental2), ("small", small)], t0)
+    top = up.top()
+    final_up = top.diffs[-1][1]
+    rdiffs = [m.diffs[-1][1] if m.diffs else 0 for m in (rental, rental2)]
+    n_conn = up.established()
+    small_ok = small.drops == 0 and not small.lost
+    for m in (rental, rental2, small):
+        m.close()
     time.sleep(1)
-    timeline(d, up, [("rental", rental), ("small", small)], t0)
-    check("success: rental never dropped", rental.drops == 0 and rental.connects == 1,
-          "drops %d connects %d" % (rental.drops, rental.connects))
-    check("success: no ramp give-up", not d.log_lines("gave up|Dropping rental"))
-    check("success: each upstream rise during the ramp logged", len(d.log_lines("upstream diff rose")) >= 3)
-    final_up = up.top().diffs[-1][1]
-    check("success: upstream diff climbed past the floor", final_up >= RENTAL_FLOOR, "final %.0f" % final_up)
-    rdiff = rental.diffs[-1][1] if rental.diffs else 0
-    check("success: rental follows the upstream diff up", rdiff == final_up or rdiff >= RENTAL_FLOOR and rdiff >= final_up / 2,
-          "rental %.0f upstream %.0f" % (rdiff, final_up))
-    rs = rental_shares(d, "clienteteste")
-    late = [s for s in rs if s["diff"] >= RENTAL_FLOOR]
-    check("success: rental credited at or above the floor after the ramp", len(late) > 0,
-          "%d of %d rental shares credited >= %d" % (len(late), len(rs), RENTAL_FLOOR))
-    over = [s for s in d.shares() if s.get("result") and s.get("diff", 0) > s.get("sdiff", 0) + 1e-6]
-    check("success: no share credited above its own difficulty", not over)
-    # Credited never above what the upstream pays: the credited diff of each
-    # rental share is at most the upstream diff in force when it was sent.
-    max_up = max(dd for _, dd in up.top().diffs)
-    check("success: credited never above the upstream diff", all(s["diff"] <= max_up for s in rs))
-    credited = sum(s["diff"] for s in rs)
-    ramp = [s for s in rs if s["diff"] < RENTAL_FLOOR]
-    print("  rental shares %d (%d during the ramp, credited %.3g = %.4f of the %d floor each; %d after, credited %.3g)"
-          % (len(rs), len(ramp), sum(s["diff"] for s in ramp),
-             (sum(s["diff"] for s in ramp) / (len(ramp) * RENTAL_FLOOR)) if ramp else 0, RENTAL_FLOOR,
-             len(late), sum(s["diff"] for s in late)))
+    check("%s: no rental dropped" % tag, rental.drops == 0 and rental2.drops == 0)
+    check("%s: no ramp give-up" % tag, not d.log_lines("gave up|Dropping rental"))
+    check("%s: each upstream rise during the ramp logged" % tag, len(d.log_lines("upstream diff rose")) >= 3)
+    check("%s: upstream diff climbed past the floor" % tag, final_up >= floor, "final %.0f" % final_up)
+    check("%s: both rentals follow the upstream diff" % tag, rdiffs == [final_up] * 2, "rentals %s" % rdiffs)
+    shares = [s for s in d.shares() if s.get("workername") and s.get("result")]
+    rs = [s for s in shares if s["workername"].startswith("clienteteste")]
+    ss = [s for s in shares if s["workername"].startswith("small")]
+    late = [s for s in rs if s["diff"] >= floor]
+    check("%s: rentals credited at or above the floor after the ramp" % tag, len(late) > 0,
+          "%d of %d shares" % (len(late), len(rs)))
+    over = [s for s in shares if s["diff"] > s["sdiff"] * 1.0001]
+    check("%s: no share credited above its own difficulty" % tag, not over)
+    check("%s: credited never above the upstream diff" % tag, all(s["diff"] <= max(x for _, x in top.diffs) for s in rs))
     accepted, rejected = sum(len(c.accepted) for c in up.conns), sum(c.rejected for c in up.conns)
-    print("  upstream accepted %d, rejected %d; credited diff sum %.3g" % (accepted, rejected, credited))
-    check("success: upstream rejected nothing", rejected == 0, "rejected %d" % rejected)
-    check("success: small miner kept mining", small.drops == 0 and small.accepted > 0,
-          "accepted %d drops %d" % (small.accepted, small.drops))
+    ramp = [s for s in rs if s["diff"] < floor]
+    ratio = sum(s["diff"] for s in ramp) / (len(ramp) * float(floor)) if ramp else 0
+    print("  rental shares: %d during the ramp, credited %.1f%% of their billed value; %d after" %
+          (len(ramp), 100 * ratio, len(late)))
+    check("%s: upstream rejected nothing" % tag, rejected == 0, "accepted %d rejected %d" % (accepted, rejected))
+
+    # billed: what the marketplace charges, each accepted share at the diff we
+    # had set. credited: what the upstream accepted, each at its diff.
+    t_s = next((t for t, x in top.diffs if x >= floor), None)
+    if t_s is not None:
+        t_s += 1
+        billed = sum(x for m in (rental, rental2) for t, x in m.billed if t > t_s)
+        paid_r = sum(x for t, x, _ in top.accepted if t > t_s)
+        n = sum(1 for t, _, _ in top.accepted if t > t_s)
+        ratio = paid_r / billed if billed else 0
+        check("%s: credited/billed is about 1 after the ramp" % tag, 0.9 <= ratio <= 1.1,
+              "%.3f over %d shares" % (ratio, n))
+    if above:
+        check("%s: the upstream settled above maxdiff" % tag, final_up > above, "%.0f > %d" % (final_up, above))
+
+    for c in up.conns:
+        for r in c.rejects:
+            print("  rejected on connection %d: %s" % (c.idx, (r,)))
+
+    # the small miner's connection is untouched by the rentals
+    rsub, ssub = set(s["subproxyid"] for s in rs), set(s["subproxyid"] for s in ss)
+    check("%s: rentals share one upstream connection, the small miner has another" % tag,
+          len(rsub) == 1 and ssub == {0} and not rsub & ssub and n_conn == 2,
+          "rentals on %s, small on %s, %d connections" % (sorted(rsub), sorted(ssub), n_conn))
+    low = max(x for _, x in up.conns[0].diffs)
+    # no higher than its own share rate asks for, give or take one x4 step
+    own = SMALL_HASHRATE * 60 / (2 ** 32 * spm)
+    check("%s: the small miner's upstream diff stays low" % tag, low <= max(4096, 4 * own),
+          "max %.0f, its own rate asks for %.0f" % (low, own))
+    t_ok = next((t for t, x in top.diffs if x >= floor), None)
+    paid = [x for t, x, _ in up.conns[0].accepted if t_ok and t > t_ok]
+    check("%s: the small miner keeps being credited while the rentals are past the floor" % tag, len(paid) >= 3,
+          "%d shares accepted upstream after that, diff %s" % (len(paid), sorted(set(paid))))
+    check("%s: the small miner was not dropped" % tag, small_ok)
     d.stop()
+
+
+def run_maxdiff(binary):
+    # the target production suggests for Braiins, and production's maxdiff
+    run_success(binary, "maxdiff", 1000000, {"maxdiff": 10000000, "useragent_diff": {"nicehash": 1000000}},
+                spm=5.0, settle=150, above=10000000)
+
+
+def run_pinned(binary, tag, spm, succeeds):
+    print("== %s: rental pinned with d=10000000, upstream target %d shares/min" % (tag, spm))
+    up, d = setup(binary, (180, 900, 1800), tag, {"maxdiff": 10000000}, start_diff=1024, policy="rate",
+                  retarget=15.0, target_spm=spm)
+    rental = SimMiner(d.port, "NiceHash/1.0.0", "clienteteste.rig1", RENTAL_HASHRATE, reconnect=True,
+                      password="d=10000000")
+    CLEANUP.append(rental.close)
+    wait_for(lambda: d.log_lines("succeeded|gave up after"), 930)
+    rental.close()
+    time.sleep(1)
+    timeline(d, up, [("rental", rental)], d.t_start)
+    billed, paid = sum(x for _, x in rental.billed), sum(x for _, x, _ in up.top().accepted)
+    print("  over the whole ramp: billed %.3g, credited %.3g = %.1f%%" % (billed, paid, 100.0 * paid / max(billed, 1)))
+    check("%s: ramp %s" % (tag, "succeeded" if succeeds else "gave up"),
+          bool(d.log_lines("succeeded" if succeeds else "gave up after")))
+    d.stop()
+
+
+def run_pinned5(binary):
+    run_pinned(binary, "pinned5", 5.0, True)
+
+
+def run_pinned20(binary):
+    run_pinned(binary, "pinned20", 20.0, False)
+
+
+def run_success_1m(binary):
+    run_success(binary, "success1m", 1000000, {"useragent_diff": {"nicehash": 1000000}})
 
 
 def run_stall(binary):
@@ -589,6 +666,17 @@ def run_stall(binary):
     check("stall: reconnecting rental refused at authorise during the cooldown", ok,
           "refusals %d" % rental.refusals)
     check("stall: refusal logged", bool(d.log_lines("Refusing rental client")))
+    # the upstream drops the rentals' idle connection: the next one is still
+    # in the cooldown
+    n = len(up.conns)
+    hangup(up.conns[-1].sock)
+    wait_for(lambda: len(up.conns) > n and up.conns[-1].ready, 20)
+    again = SimMiner(d.port, "NiceHash/1.0.0", "clienteteste.rig1", RENTAL_HASHRATE, reconnect=True)
+    ok = wait_for(lambda: again.refusals >= 1 or again.accepted, 15)
+    again.close()
+    check("stall: cooldown survives the loss of the rentals' connection", ok and not again.accepted
+          and len(up.conns) == n + 1, "refusals %d accepted %d, connections made %d -> %d" %
+          (again.refusals, again.accepted, n, len(up.conns)))
     drops = d.log_lines("Dropping rental client")
     check("stall: the rental was dropped once at the give-up", len(drops) >= 1, "%d drop lines" % len(drops))
     d.stop()
@@ -598,7 +686,7 @@ def run_max(binary):
     print("== max: upstream rises too slowly")
     up, d = setup(binary, (60, 60, 300), "max", start_diff=1024, policy="slow", retarget=10.0, slow_step=1.25)
     t0 = d.t_start
-    rental = SimMiner(d.port, "NiceHash/1.0.0", "clienteteste.rig1", RENTAL_HASHRATE)
+    rental = SimMiner(d.port, "NiceHash/1.0.0", "clienteteste.rig1", RENTAL_HASHRATE, reconnect=True)
     CLEANUP.append(rental.close)
     ok = wait_for(lambda: d.log_lines("gave up after .*still below"), 100)
     rental.close()
@@ -613,7 +701,7 @@ def run_disabled(binary):
     print("== disabled: rental_ramp_max 0")
     up, d = setup(binary, (180, 0, 1800), "off", start_diff=1024, policy="rate")
     t0 = d.t_start
-    rental = SimMiner(d.port, "NiceHash/1.0.0", "clienteteste.rig1", RENTAL_HASHRATE)
+    rental = SimMiner(d.port, "NiceHash/1.0.0", "clienteteste.rig1", RENTAL_HASHRATE, reconnect=True)
     CLEANUP.append(rental.close)
     ok = wait_for(lambda: d.log_lines(r"Dropping rental client .*rental ramp disabled"), 30)
     rental.close()
@@ -629,7 +717,7 @@ def run_reconnect(binary):
     up, d = setup(binary, (600, 900, 1800), "reconn", start_diff=1024, policy="fixed")
     seen = []
     for i in range(n):
-        m = SimMiner(d.port, "NiceHash/1.0.0", "clienteteste.rig1", RENTAL_HASHRATE)
+        m = SimMiner(d.port, "NiceHash/1.0.0", "clienteteste.rig1", RENTAL_HASHRATE, reconnect=True)
         # long enough to authorise and mine, so the proxy records the session
         wait_for(lambda: m.accepted > 0 or m.lost, 10)
         m.close()
@@ -641,7 +729,8 @@ def run_reconnect(binary):
     d.stop()
 
 
-SCENARIOS = [("reconnect", run_reconnect), ("success", run_success), ("stall", run_stall), ("max", run_max), ("disabled", run_disabled)]
+SCENARIOS = [("reconnect", run_reconnect), ("success", run_success), ("success1m", run_success_1m), ("maxdiff", run_maxdiff),
+             ("pinned5", run_pinned5), ("pinned20", run_pinned20), ("stall", run_stall), ("max", run_max), ("disabled", run_disabled)]
 
 
 def main():

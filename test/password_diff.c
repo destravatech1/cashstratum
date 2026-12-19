@@ -867,8 +867,8 @@ static void test_ramp_cooldown_refuses_authorise(void)
 }
 
 /* Once the upstream is at or above a rental's floor an unpinned rental takes
- * the upstream diff, up or down (capped at maxdiff), so none of its shares is
- * accepted and billed below what the upstream pays; below the floor it keeps
+ * the upstream diff, up or down (maxdiff or not), so each of its shares is
+ * forwarded and worth what was billed; below the floor it keeps
  * the floor. A pinned rental is left to the d= pin. */
 static void test_rental_follows_upstream(void)
 {
@@ -879,9 +879,10 @@ static void test_rental_follows_upstream(void)
 	assert(rental_upstream_target(&client, 100000) == 500000);
 	assert(rental_upstream_target(&client, 500000) == 500000);
 	assert(rental_upstream_target(&client, 5242880) == 5242880);
-	ckpool.maxdiff = 2000000;
-	assert(rental_upstream_target(&client, 5242880) == 2000000);
-	ckpool.maxdiff = 0;
+	/* maxdiff does not cap it: shares between the two would be billed and
+	 * not forwarded */
+	ckpool.maxdiff = 10000000;
+	assert(rental_upstream_target(&client, 33554432) == 33554432);
 
 	ckpool.proxy = true;
 	strcpy(client.identity, "7");
@@ -892,6 +893,10 @@ static void test_rental_follows_upstream(void)
 	proxy.diff_known = true;
 	assert(clamp_to_upstream_diff(&client));
 	assert(client.diff == 5242880);
+	proxy.diff = 33554432;
+	assert(clamp_to_upstream_diff(&client));
+	assert(client.diff == 33554432);
+	ckpool.maxdiff = 0;
 	proxy.diff = 1048576;
 	assert(clamp_to_upstream_diff(&client));
 	assert(client.diff == 1048576);
@@ -963,6 +968,127 @@ static void test_reconnect_recruits_nothing(void)
 	ckpool.proxy = false;
 }
 
+/* Rentals have an upstream connection of their own, shared by all of them and
+ * never by anyone else; subid 0 is never it. */
+static void test_rental_subproxy(void)
+{
+	int i;
+
+	/* Only the general connection: ask for one, once, and refuse meanwhile
+	 * rather than mix */
+	setup_proxies(0);
+	assert(select_sdata(&ckp_sd, 0) == &subs_sdata[0] && subs[0].general);
+	for (i = 0; i < 50; i++)
+		assert(!rental_subproxy(&ckp_sd));
+	assert(queued_msgs == 1 && !strcmp(last_queued, "recruit=0:1"));
+
+	/* Subscribed, no work yet: still on its way */
+	setup_proxies(1);
+	subs_sdata[1].current_workbase = NULL;
+	subs[0].rental_recruit = time(NULL) - RENTAL_RECRUIT_SECS - 1;
+	assert(!rental_subproxy(&ckp_sd) && !queued_msgs);
+	subs[0].rental_recruit = time(NULL) - RENTAL_COMING_SECS - 1;
+	assert(!rental_subproxy(&ckp_sd) && queued_msgs == 1);
+
+	/* An idle one is reserved, then reused by every rental */
+	setup_proxies(3);
+	assert(rental_subproxy(&ckp_sd) == &subs[1] && subs[1].rental);
+	for (i = 0; i < 50; i++) {
+		subs[1].clients++;
+		assert(rental_subproxy(&ckp_sd) == &subs[1]);
+		assert(select_sdata(&ckp_sd, 0) == &subs_sdata[0]);
+	}
+	assert(!queued_msgs && !subs[2].rental && !subs[1].general);
+
+	/* The general one full: others go to a third, never the rentals' */
+	subs[0].clients = subs[0].max_clients;
+	assert(select_sdata(&ckp_sd, 0) == &subs_sdata[2] && subs[2].general);
+	/* and one that served others is never reserved for rentals */
+	subs[1].dead = true;
+	assert(rental_subproxy(&ckp_sd) == &subs[3]);
+
+	/* Only the rentals' alive: no room for others, so they fail over */
+	subs[0].dead = subs[2].dead = true;
+	assert(__subproxies_alive(&subs[0]) == false);
+	assert(!select_sdata(&ckp_sd, 0));
+	ckpool.proxy = false;
+}
+
+/* The ramp belongs to the rentals' connection; when that dies the next one
+ * carries on the cooldown and the rental_ramp_max clock. */
+static void test_rental_subproxy_replaced(void)
+{
+	const time_t now = time(NULL);
+
+	ramp_conf(180, 900, 1800);
+	setup_proxies(2);
+	subs[2].diff = 1024;
+	assert(rental_subproxy(&ckp_sd) == &subs[1]);
+	assert(!subs[1].ramp.active && !subs[1].ramp.cooldown_until);
+	subs[1].ramp.cooldown_until = now + 1000;
+	rental_subproxy_died(&subs[1]);
+	subs[1].dead = true;
+	assert(queued_msgs == 1 && !strcmp(last_queued, "recruit=0:1"));
+	assert(rental_subproxy(&ckp_sd) == &subs[2]);
+	assert(subs[2].ramp.cooldown_until == now + 1000);
+	assert(!subs[0].ramp_saved.cooldown_until && !subs[0].ramp.cooldown_until);
+
+	setup_proxies(2);
+	subs[2].diff = 1024;
+	assert(rental_subproxy(&ckp_sd) == &subs[1]);
+	assert(rental_ramp_share(&subs[1], "7", 65536, 500000, now - 800) == RAMP_KEEP);
+	subs[1].ramp.last_rise = subs[1].ramp.last_share = now - 10;
+	rental_subproxy_died(&subs[1]);
+	subs[1].dead = true;
+	assert(rental_subproxy(&ckp_sd) == &subs[2]);
+	assert(subs[2].ramp.active && subs[2].ramp.start == now - 800);
+	assert(subs[2].ramp.last_rise >= now && subs[2].ramp.last_diff == 1024);
+	assert(rental_ramp_share(&subs[2], "7", 1024, 500000, now + 99) == RAMP_KEEP);
+	assert(rental_ramp_share(&subs[2], "7", 1024, 500000, now + 100) == RAMP_GAVE_UP);
+	ckpool.proxy = false;
+}
+
+/* Our vardiff never moves a rental in proxy mode, however fast its shares
+ * come: below its need that would slow the rate the upstream must see and
+ * raise the goal; at the upstream diff it could only pull it away. The rate
+ * here would raise an ordinary client (sending aborts in this test). */
+static void test_rental_vardiff_frozen(void)
+{
+	const double updiffs[] = { 2048, 500000, 33554432 };
+	stratum_instance_t client;
+	worker_instance_t worker;
+	user_instance_t user;
+	sdata_t sdata;
+	workbase_t wb;
+	int i, j;
+
+	ramp_conf(180, 900, 1800);
+	ckpool.maxdiff = 10000000;
+	for (i = 0; i < 3; i++) {
+		proxy_t proxy = {0};
+
+		setup_client(&client, &sdata, &wb, &worker, &user);
+		ckpool.proxy = true;
+		proxy.diff_known = true;
+		proxy.diff = wb.diff = updiffs[i];
+		client.proxy = &proxy;
+		client.rental_diff = true;
+		client.diff = client.old_diff = client.suggest_diff = client.base_suggest_diff = 500000;
+		client.dsps1 = client.dsps5 = 1e9;
+		tv_time(&client.first_share);
+		client.first_share.tv_sec -= 300;
+		client.ldc = client.first_share;
+		queued_msgs = 0;
+		/* 500000 rather than updiff: a share on a job from before the
+		 * upstream diff fell reaches vardiff at the client's own diff */
+		for (j = 0; j < 100; j++)
+			add_submit(&client, 500000, true, true);
+		assert(client.diff == 500000 && !client.ssdc && !queued_msgs);
+	}
+	ckpool.maxdiff = 0;
+	ckpool.proxy = false;
+}
+
 int main(void)
 {
 	ckpool.mindiff = POOL_MINDIFF;
@@ -994,6 +1120,9 @@ int main(void)
 	test_ramp_cooldown_refuses_authorise();
 	test_rental_follows_upstream();
 	test_reconnect_recruits_nothing();
+	test_rental_subproxy();
+	test_rental_subproxy_replaced();
+	test_rental_vardiff_frozen();
 	puts("password_diff: all OK");
 	return 0;
 }
