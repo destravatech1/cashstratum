@@ -525,6 +525,7 @@ struct proxy_base {
 	bool rental;	/* rentals only (never subid 0) */
 	bool general;	/* everyone else */
 	time_t rental_recruit; /* On a parent: last subproxy asked for rentals */
+	time_t renew_asked;	/* Last generator_rental_renew() */
 };
 
 typedef struct session session_t;
@@ -3622,6 +3623,25 @@ static void generator_recruit(const int proxyid, const int recruits)
 	LOGINFO("Stratifer requesting %d more subproxies of proxy %d from generator",
 		recruits, proxyid);
 	send_proc(ckpool.generator,buf);
+}
+
+/* Least seconds between two renewal requests of one connection; the generator
+ * decides whether one is due. */
+#define RENEW_ASK_SECS	2
+
+/* PPS Mais Brasil: a rental is mining above the difficulty its SV2 upstream
+ * channel has fallen to while idle. Ask the generator for a fresh channel,
+ * which the upstream opens at the difficulty of the hashrate we declare. */
+static void generator_rental_renew(proxy_t *proxy, const time_t now)
+{
+	char buf[64];
+
+	if (ckpool.rental_nominal_hashrate <= 0 || !proxy->subid ||
+	    now - __atomic_load_n(&proxy->renew_asked, __ATOMIC_RELAXED) < RENEW_ASK_SECS)
+		return;
+	__atomic_store_n(&proxy->renew_asked, now, __ATOMIC_RELAXED);
+	sprintf(buf, "rentalrenew=%d:%d", proxy->id, proxy->subid);
+	send_proc(ckpool.generator, buf);
 }
 
 /* Find how much headroom we have and connect up to that many clients that are
@@ -9165,6 +9185,7 @@ static void add_submit_worker(stratum_instance_t *client, worker_instance_t *wor
 			connector_drop_reason(client, DR_OTHER);
 			return;
 		}
+		generator_rental_renew(client->proxy, now_t.tv_sec);
 	}
 
 	/* A difficulty pinned by the password is never re-targeted. Return

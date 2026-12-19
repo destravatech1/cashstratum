@@ -205,6 +205,10 @@ struct ckpool_instance {
 	int rental_ramp_stall;
 	int rental_ramp_max;
 	int rental_ramp_cooldown;
+	/* PPS Mais Brasil: hashrate (h/s) declared when opening the SV2 channel
+	 * of a rental connection, so the upstream starts it at the difficulty of
+	 * that rate instead of its lowest one. 0 (default) declares none. */
+	double rental_nominal_hashrate;
 	/* Maximum distinct users to create from authorisations, 0 to disable */
 	int maxusers;
 	/* Maximum concurrent subclient instances one passthrough, node or
@@ -354,6 +358,11 @@ struct ckpool_instance {
 	char **proxyurl;
 	char **proxyauth;
 	char **proxypass;
+	/* PPS Mais Brasil: per-entry SV2 URL (with authority key) for the
+	 * connections of rentals, NULL for none. Only the proxies in the
+	 * config (proxyjds_count of them) have one. Read with
+	 * proxy_rental_url(). */
+	char **proxyrental;
 	/* Per-entry SV2 Job Declaration server URL, NULL when the entry does no
 	 * job declaration. Presence enables the JD client for that upstream and
 	 * requires an SV2 proxyurl plus a mining IPC socket. */
@@ -425,6 +434,13 @@ static inline const char *proxy_jds(const int id)
 	if (id < 0 || id >= ckpool.proxyjds_count || !ckpool.proxyjds)
 		return NULL;
 	return ckpool.proxyjds[id];
+}
+
+static inline const char *proxy_rental_url(const int id)
+{
+	if (id < 0 || id >= ckpool.proxyjds_count || !ckpool.proxyrental)
+		return NULL;
+	return ckpool.proxyrental[id];
 }
 
 enum stratum_msgtype {

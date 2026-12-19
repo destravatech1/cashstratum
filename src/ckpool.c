@@ -9,6 +9,7 @@
 
 #include "config.h"
 
+#include <math.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -1524,6 +1525,7 @@ static void parse_proxies(yyjson_val *arr_val, const int arr_size)
 	ckpool.proxyauth = ckzalloc(sizeof(char *) * arr_size);
 	ckpool.proxypass = ckzalloc(sizeof(char *) * arr_size);
 	ckpool.proxyjds = ckzalloc(sizeof(char *) * arr_size);
+	ckpool.proxyrental = ckzalloc(sizeof(char *) * arr_size);
 	ckpool.proxyjds_count = arr_size;
 	for (i = 0; i < arr_size; i++) {
 		val = yyjson_arr_get(arr_val, i);
@@ -1532,6 +1534,11 @@ static void parse_proxies(yyjson_val *arr_val, const int arr_size)
 		if (!yyjson_obj_get_string(&ckpool.proxypass[i], val, "pass"))
 			ckpool.proxypass[i] = strdup("");
 		yyjson_obj_get_string(&ckpool.proxyjds[i], val, "jds");
+		yyjson_obj_get_string(&ckpool.proxyrental[i], val, "rental_url");
+#ifndef HAVE_SV2
+		if (ckpool.proxyrental[i])
+			LOGWARNING("proxy[%d] has a rental_url but this build has no Stratum V2 support (--enable-sv2): ignored, rentals use its url", i);
+#endif
 	}
 }
 
@@ -2071,6 +2078,14 @@ static void parse_config(void)
 	yyjson_obj_get_int(&ckpool.rental_ramp_cooldown, json_conf, "rental_ramp_cooldown");
 	if (ckpool.rental_ramp_cooldown < 0)
 		ckpool.rental_ramp_cooldown = 0;
+	{
+		/* Read as a number: it may be written 25e15 or as an integer */
+		yyjson_val *val = yyjson_obj_get(json_conf, "rental_nominal_hashrate");
+
+		ckpool.rental_nominal_hashrate = yyjson_is_num(val) ? yyjson_get_num(val) : 0;
+		if (!isfinite(ckpool.rental_nominal_hashrate) || ckpool.rental_nominal_hashrate < 0)
+			ckpool.rental_nominal_hashrate = 0;
+	}
 	yyjson_obj_get_int(&ckpool.maxusers, json_conf, "maxusers");
 	yyjson_obj_get_int(&ckpool.maxsubclients, json_conf, "maxsubclients");
 	yyjson_obj_get_bool(&ckpool.reconnect, json_conf, "reconnect");
@@ -2318,6 +2333,7 @@ static void report_config(void)
 	printf("rental_ramp_stall = %d\n", ckpool.rental_ramp_stall);
 	printf("rental_ramp_max = %d\n", ckpool.rental_ramp_max);
 	printf("rental_ramp_cooldown = %d\n", ckpool.rental_ramp_cooldown);
+	printf("rental_nominal_hashrate = %g\n", ckpool.rental_nominal_hashrate);
 	printf("maxusers = %d\n", ckpool.maxusers);
 	printf("maxsubclients = %d\n", ckpool.maxsubclients);
 	printf("reconnect = %s\n", ckpool.reconnect ? "true" : "false");

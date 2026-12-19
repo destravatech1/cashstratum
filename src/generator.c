@@ -68,6 +68,7 @@ struct notify_instance {
 	 * on a different thread, so it must not chase ring memory.
 	 */
 	double sv2_diff;	/* upstream difficulty of this specific job */
+	uint64_t sv2_chan_gen;	/* the channel it came on, see sv2_proxy.chan_gen */
 	bool sv2_custom;
 	struct sv2_jdc_template *sv2_tmpl;	/* reference held */
 	/* Declared-form coinbase either side of the extranonce hole, for a local
@@ -265,6 +266,17 @@ struct proxy_instance {
 	bool sv2_no_work_selection;	/* Pool refused REQUIRES_WORK_SELECTION once */
 	uint8_t sv2_authority[32];	/* Pool authority x-only pubkey (from URL path) */
 	struct sv2_proxy *sv2p;		/* SV2 Noise/channel/job state (SV2 proxies only) */
+	/* PPS Mais Brasil: hashrate declared when opening the channel, 0 none */
+	double sv2_nominal;
+	/* On a parent: the SV2 upstream its subproxies connect to (rental_url),
+	 * NULL for its own url, and when to try it again after it failed */
+	char *rental_url;
+	uint8_t rental_authority[32];
+	time_t rental_retry;
+	/* Renewal of a rental channel (sv2_renew), under the parent's proxy_lock */
+	bool renewing;
+	time_t last_renew;
+	int renew_gap;
 #endif
 };
 
@@ -1792,8 +1804,8 @@ static void prepare_proxy(proxy_instance_t *proxi);
 
 #ifdef HAVE_SV2
 static void sv2_proxy_reset(proxy_instance_t *proxi);
-static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
-				   int64_t client_id);
+static const char *sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
+					  int64_t client_id, upstream_share_t *us);
 static void sv2_proxy_share_solve(int proxyid, yyjson_mut_val *val);
 
 /* An upstream URL is Stratum V2 when its path carries a valid base58check pool
@@ -1907,6 +1919,13 @@ static proxy_instance_t *create_subproxy(gdata_t *gdata, proxy_instance_t *proxi
 	 * the already-verified authority key from the parent. */
 	subproxy->sv2 = proxi->sv2;
 	memcpy(subproxy->sv2_authority, proxi->sv2_authority, 32);
+	/* PPS Mais Brasil: unless it is for the entry's rental_url */
+	if (proxi->rental_url && url == proxi->rental_url) {
+		subproxy->sv2 = true;
+		memcpy(subproxy->sv2_authority, proxi->rental_authority, 32);
+	}
+	if (subproxy->sv2)
+		subproxy->sv2_nominal = ckpool.rental_nominal_hashrate;
 #endif
 	cksem_init(&subproxy->cs.sem);
 	cksem_post(&subproxy->cs.sem);
@@ -2876,14 +2895,13 @@ static void submit_share(gdata_t *gdata, yyjson_mut_doc *doc)
 	if (proxi->sv2) {
 		/* Encode SubmitSharesExtended and send on the Noise transport,
 		 * never SV1 JSON. Accounting happens on SubmitShares.Success/.Error.
-		 * PPS Mais Brasil: SV2 answers are per batch of sequence numbers
-		 * and are not matched to shares here, so the verdict is written as
-		 * sent; see README-CSPROXY.md. */
+		 * PPS Mais Brasil: so is the verdict, see sv2_pending_share. */
 		upstream_share_t *us = upstream_share_from(val);
+		const char *reason = sv2_proxy_submit_share(proxi, val, client_id, us);
 
-		sv2_proxy_submit_share(proxi, val, client_id);
-		if (us) {
-			stratifier_upstream_verdict(us, true, "sv2: not tracked per share");
+		/* Never sent, and so still ours */
+		if (reason && us) {
+			stratifier_upstream_verdict(us, false, reason);
 			free_upstream_share(us);
 		}
 		goto out;
@@ -3535,8 +3553,17 @@ struct sv2_proxy_job {
 	uint16_t dcb_prefix_len, dcb_suffix_len;
 };
 
-/* Errors may follow success batches for higher sequences. Keep a bounded
- * history for their individual difficulty; successes account explicit totals. */
+/* PPS Mais Brasil: every share sent on the channel until it is settled, in
+ * sequence order, with the verdict it is owed.
+ *
+ * SubmitShares.Error names its share. SubmitShares.Success does not: it gives
+ * how many more were accepted and the highest accepted sequence number, which
+ * is not a cumulative acknowledgement, as a lower one may still be rejected.
+ * So confirmations are only counted (acked) and a share is settled as accepted
+ * once its own acceptance is certain: when the count equals the number of
+ * unsettled shares up to that sequence number, or of all of them. Until then
+ * they are held, for the errors or successes that will make it certain. See
+ * sv2_proxy_age() for what is still held when the time is up. */
 #define SV2_PROXY_MAX_UNANSWERED 4096
 #define SV2_PROXY_SHARE_HISTORY 65536
 #define SV2_PROXY_ACK_TIMEOUT 120
@@ -3544,6 +3571,13 @@ struct sv2_pending_share {
 	uint32_t seq;
 	double diff;
 	int64_t client_id;
+	time_t submitted;
+	bool cand;			/* seq at or below the highest accepted one */
+	upstream_share_t *us;		/* NULL when no verdict is owed */
+	/* Once settled: */
+	bool result;
+	char *reason;
+	struct sv2_pending_share *next;
 	UT_hash_handle hh;
 };
 
@@ -3556,6 +3590,9 @@ struct sv2_proxy {
 	 * one can be refused. Kept across connections so a new one can never
 	 * repeat an old value. */
 	uint64_t layout_gen;
+	/* PPS Mais Brasil: changed whenever the channel is another one, so a
+	 * share on a job of an earlier channel is never sent on this one. */
+	uint64_t chan_gen;
 	double target_diff;	/* target for future jobs, not active work */
 	sv2_noise_session_t *noise;
 	uint32_t channel_id;
@@ -3563,8 +3600,13 @@ struct sv2_proxy {
 	uint32_t next_request_id;
 	uint32_t next_seq;		/* SubmitSharesExtended sequence */
 	struct sv2_pending_share *pending; /* recent submissions, including batched successes */
-	uint32_t unanswered;
+	uint32_t unanswered;		/* pending less acked */
+	uint32_t acked;			/* accepted, not known which */
+	uint32_t cands;			/* pending with cand set */
+	struct sv2_pending_share *last_cand;
 	time_t last_share_response;
+	time_t last_rx;			/* last bytes from the upstream */
+	double open_diff;		/* difficulty the channel was opened at */
 
 	uint8_t extranonce_prefix[SV2_MAX_B0_32];	/* pool-assigned, into coinb1 */
 	uint8_t extranonce_prefix_len;
@@ -3627,40 +3669,95 @@ struct sv2_proxy {
 	size_t rx_len, rx_cap;
 };
 
-/* send_lock held for all ledger operations. Aggregate success counts cannot
- * identify each accepted sequence: last_sequence_number is not a cumulative ACK. */
-static void sv2_proxy_clear_shares(struct sv2_proxy *sp)
+/* send_lock held for all ledger operations. Settled shares are moved to the
+ * list at settled, for sv2_settle_shares() after the lock is released. */
+static void __sv2_settle(struct sv2_proxy *sp, struct sv2_pending_share *ps, const bool result,
+			 const char *reason, struct sv2_pending_share **settled)
 {
-	struct sv2_pending_share *ps, *tmp;
+	if (ps->cand) {
+		sp->cands--;
+		if (sp->last_cand == ps)
+			sp->last_cand = ps->hh.prev;
+	}
+	HASH_DEL(sp->pending, ps);
+	ps->result = result;
+	ps->reason = reason ? strdup(reason) : NULL;
+	ps->next = *settled;
+	*settled = ps;
+}
 
-	HASH_ITER(hh, sp->pending, ps, tmp) {
-		HASH_DEL(sp->pending, ps);
+/* Write the verdicts owed for settled shares and free them. Without locks, as
+ * settle_share(). */
+static void sv2_settle_shares(struct sv2_pending_share *settled)
+{
+	struct sv2_pending_share *ps, *list = NULL;
+
+	/* Oldest first */
+	while ((ps = settled)) {
+		settled = ps->next;
+		ps->next = list;
+		list = ps;
+	}
+	while ((ps = list)) {
+		list = ps->next;
+		if (ps->us) {
+			stratifier_upstream_verdict(ps->us, ps->result, ps->reason);
+			free_upstream_share(ps->us);
+		}
+		free(ps->reason);
 		free(ps);
 	}
 }
 
+/* Answers to what is pending can no longer come */
+static void __sv2_settle_all(struct sv2_proxy *sp, const char *reason,
+			     struct sv2_pending_share **settled)
+{
+	struct sv2_pending_share *ps, *tmp;
+
+	HASH_ITER(hh, sp->pending, ps, tmp)
+		__sv2_settle(sp, ps, false, reason, settled);
+	sp->unanswered = sp->acked = 0;
+}
+
+/* Settle as accepted what the count of confirmations makes certain */
+static void __sv2_resolve_acked(struct sv2_proxy *sp, struct sv2_pending_share **settled)
+{
+	struct sv2_pending_share *ps, *tmp;
+	bool all;
+
+	if (!sp->acked)
+		return;
+	all = sp->acked == HASH_COUNT(sp->pending);
+	if (!all && sp->acked != sp->cands)
+		return;
+	HASH_ITER(hh, sp->pending, ps, tmp) {
+		if (!all && !ps->cand)
+			break;
+		__sv2_settle(sp, ps, true, NULL, settled);
+	}
+	sp->acked = 0;
+}
+
+/* Takes us over when it returns true */
 static bool sv2_proxy_track_share(struct sv2_proxy *sp, uint32_t seq, double diff,
-				  int64_t client_id, time_t now)
+				  int64_t client_id, time_t now, upstream_share_t *us)
 {
 	struct sv2_pending_share *ps;
 
 	if (sp->unanswered >= SV2_PROXY_MAX_UNANSWERED ||
+	    HASH_COUNT(sp->pending) >= SV2_PROXY_SHARE_HISTORY ||
 	    (sp->unanswered && now - sp->last_share_response >= SV2_PROXY_ACK_TIMEOUT))
 		return false;
 	HASH_FIND(hh, sp->pending, &seq, sizeof(seq), ps);
 	if (ps)
 		return false;
-	if (HASH_COUNT(sp->pending) >= SV2_PROXY_SHARE_HISTORY) {
-		/* This is only rejection lookup history, not creditable work. A
-		 * response older than the history forces a reconnect below. */
-		ps = sp->pending;
-		HASH_DEL(sp->pending, ps);
-		free(ps);
-	}
 	ps = ckzalloc(sizeof(*ps));
 	ps->seq = seq;
 	ps->diff = diff;
 	ps->client_id = client_id;
+	ps->submitted = now;
+	ps->us = us;
 	HASH_ADD(hh, sp->pending, seq, sizeof(seq), ps);
 	if (!sp->unanswered++)
 		sp->last_share_response = now;
@@ -3668,20 +3765,31 @@ static bool sv2_proxy_track_share(struct sv2_proxy *sp, uint32_t seq, double dif
 }
 
 static bool sv2_proxy_accept_batch(struct sv2_proxy *sp,
-				   const struct sv2_submit_shares_success *ok, time_t now)
+				   const struct sv2_submit_shares_success *ok, time_t now,
+				   struct sv2_pending_share **settled)
 {
+	struct sv2_pending_share *ps;
+
 	if (ok->channel_id != sp->channel_id || !ok->new_submits_accepted_count ||
 	    ok->new_submits_accepted_count > sp->unanswered)
 		return false;
 	sp->unanswered -= ok->new_submits_accepted_count;
+	sp->acked += ok->new_submits_accepted_count;
 	sp->last_share_response = now;
-	if (!sp->unanswered)
-		sv2_proxy_clear_shares(sp);
+	/* Sequence numbers wrap */
+	ps = sp->last_cand ? sp->last_cand->hh.next : sp->pending;
+	while (ps && (int32_t)(ps->seq - ok->last_sequence_number) <= 0) {
+		ps->cand = true;
+		sp->cands++;
+		sp->last_cand = ps;
+		ps = ps->hh.next;
+	}
+	__sv2_resolve_acked(sp, settled);
 	return true;
 }
 
-static bool sv2_proxy_reject_share(struct sv2_proxy *sp, uint32_t seq,
-				   double *diff, time_t now)
+static bool sv2_proxy_reject_share(struct sv2_proxy *sp, uint32_t seq, const char *reason,
+				   double *diff, time_t now, struct sv2_pending_share **settled)
 {
 	struct sv2_pending_share *ps;
 
@@ -3689,13 +3797,73 @@ static bool sv2_proxy_reject_share(struct sv2_proxy *sp, uint32_t seq,
 	if (!ps || !sp->unanswered)
 		return false;
 	*diff = ps->diff;
-	HASH_DEL(sp->pending, ps);
-	free(ps);
+	__sv2_settle(sp, ps, false, reason, settled);
 	sp->unanswered--;
 	sp->last_share_response = now;
-	if (!sp->unanswered)
-		sv2_proxy_clear_shares(sp);
+	__sv2_resolve_acked(sp, settled);
 	return true;
+}
+
+static bool sv2_same_verdict(const struct sv2_pending_share *a, const struct sv2_pending_share *b)
+{
+	return a->us && b->us && a->us->diff == b->us->diff &&
+	       a->us->username && b->us->username && a->us->workername && b->us->workername &&
+	       !strcmp(a->us->username, b->us->username) &&
+	       !strcmp(a->us->workername, b->us->workername);
+}
+
+/* Settle what is still pending SV2_PROXY_ACK_TIMEOUT seconds after it was
+ * sent. Where confirmations were counted without it being certain whose they
+ * are, the upstream never answered for some of the shares up to its last
+ * accepted sequence number. If all of those are the same worker's at the same
+ * difficulty it makes no difference which: as many as were confirmed are
+ * settled as accepted, the rest as timed out. If not, none is. Returns true
+ * when anything had no answer: a late one could then be counted for another
+ * share, so the connection has to go. */
+static bool sv2_proxy_age(struct sv2_proxy *sp, const time_t now,
+			  struct sv2_pending_share **settled)
+{
+	struct sv2_pending_share *ps, *tmp, *first = sp->pending;
+	bool same = true, ret = false;
+	uint32_t left;
+
+	if (!first || now - first->submitted < SV2_PROXY_ACK_TIMEOUT)
+		return false;
+	if (sp->acked && first->cand && sp->acked < sp->cands) {
+		HASH_ITER(hh, sp->pending, ps, tmp) {
+			if (!ps->cand)
+				break;
+			if (!sv2_same_verdict(first, ps))
+				same = false;
+		}
+		left = same ? sp->acked : 0;
+		sp->unanswered -= sp->cands - sp->acked;
+		sp->acked = 0;
+		ret = true;
+		HASH_ITER(hh, sp->pending, ps, tmp) {
+			if (!ps->cand)
+				break;
+			if (left) {
+				left--;
+				__sv2_settle(sp, ps, true, NULL, settled);
+			} else {
+				__sv2_settle(sp, ps, false, same ? "timeout" :
+					     "timeout: ambiguous batch answer", settled);
+			}
+		}
+	} else if (sp->acked) {
+		/* More confirmed than sent up to that sequence number */
+		__sv2_settle_all(sp, "timeout: ambiguous batch answer", settled);
+		return true;
+	}
+	HASH_ITER(hh, sp->pending, ps, tmp) {
+		if (now - ps->submitted < SV2_PROXY_ACK_TIMEOUT)
+			break;
+		__sv2_settle(sp, ps, false, "timeout", settled);
+		sp->unanswered--;
+		ret = true;
+	}
+	return ret;
 }
 
 /* Release everything a job slot owns, leaving it zeroed. */
@@ -3724,7 +3892,7 @@ static void sv2_proxy_reset(proxy_instance_t *proxi)
 {
 	struct sv2_jdc_template *tmpls[SV2_PROXY_JOBS + 1];
 	struct sv2_proxy *sp = proxi->sv2p;
-	struct sv2_pending_share *ps, *tmp;
+	struct sv2_pending_share *settled = NULL;
 	int i;
 
 	if (!sp)
@@ -3752,14 +3920,13 @@ static void sv2_proxy_reset(proxy_instance_t *proxi)
 	tmpls[i] = sp->custom_stage.tmpl;
 	sp->custom_stage.tmpl = NULL;
 	sv2_proxy_job_clear(&sp->custom_stage);
-	HASH_ITER(hh, sp->pending, ps, tmp) {
-		HASH_DEL(sp->pending, ps);
-		dealloc(ps);
-	}
+	__sv2_settle_all(sp, "dropped: upstream connection lost", &settled);
 	dealloc(sp->rx);
 	memset((char *)sp + SV2_PROXY_STATE_OFS, 0, sizeof(*sp) - SV2_PROXY_STATE_OFS);
 	sp->layout_gen++;
+	sp->chan_gen++;
 	mutex_unlock(&sp->send_lock);
+	sv2_settle_shares(settled);
 	for (i = 0; i <= SV2_PROXY_JOBS; i++)
 		sv2_jdc_template_put(tmpls[i]);
 }
@@ -3767,27 +3934,34 @@ static void sv2_proxy_reset(proxy_instance_t *proxi)
 /* Encrypt and send one plaintext SV2 message on the connection. The outbound
  * Noise CipherState is single-writer: send_lock serialises the submit path,
  * any UpdateChannel timer, and the connect sequence. */
-static bool sv2_proxy_send(proxy_instance_t *proxi, connsock_t *cs, uint8_t msg_type,
-			   bool channel_msg, const uint8_t *pay, size_t paylen)
+static bool __sv2_proxy_send(struct sv2_proxy *sp, const int fd, uint8_t msg_type,
+			     bool channel_msg, const uint8_t *pay, size_t paylen)
 {
-	struct sv2_proxy *sp = proxi->sv2p;
 	uint8_t *frame = NULL, *ct = NULL;
 	size_t flen = 0, ctlen = 0;
 	uint16_t ext = channel_msg ? SV2_CHANNEL_MSG_BIT : 0;
 	bool ret = false;
 
-	if (!sp || !sp->noise)
-		return false;
-	if (!sv2_build_frame(ext, msg_type, pay, (uint32_t)paylen, &frame, &flen))
-		goto out;
-	mutex_lock(&sp->send_lock);
-	/* Rechecked under the lock a reset tears the session down under */
-	if (sp->noise && sv2_noise_encrypt_frame(sp->noise, frame, flen, &ct, &ctlen))
-		ret = write_socket(cs->fd, ct, ctlen) == (int)ctlen;
-	mutex_unlock(&sp->send_lock);
-out:
+	if (sp->noise &&
+	    sv2_build_frame(ext, msg_type, pay, (uint32_t)paylen, &frame, &flen) &&
+	    sv2_noise_encrypt_frame(sp->noise, frame, flen, &ct, &ctlen))
+		ret = write_socket(fd, ct, ctlen) == (int)ctlen;
 	dealloc(frame);
 	dealloc(ct);
+	return ret;
+}
+
+static bool sv2_proxy_send(proxy_instance_t *proxi, connsock_t *cs, uint8_t msg_type,
+			   bool channel_msg, const uint8_t *pay, size_t paylen)
+{
+	struct sv2_proxy *sp = proxi->sv2p;
+	bool ret;
+
+	if (!sp)
+		return false;
+	mutex_lock(&sp->send_lock);
+	ret = __sv2_proxy_send(sp, cs->fd, msg_type, channel_msg, pay, paylen);
+	mutex_unlock(&sp->send_lock);
 	return ret;
 }
 
@@ -4018,7 +4192,9 @@ static bool sv2_proxy_open(proxy_instance_t *proxi, connsock_t *cs)
 	oc.request_id = ++sp->next_request_id;
 	snprintf(oc.user_identity, sizeof(oc.user_identity), "%s",
 		 proxi->auth ? proxi->auth : "");
-	oc.nominal_hash_rate = 0.0f;		/* no devices yet (spec 5.3.2) */
+	/* No devices yet (spec 5.3.2), unless told what to expect: upstreams
+	 * such as Braiins open the channel at the difficulty of this rate */
+	oc.nominal_hash_rate = (float)proxi->sv2_nominal;
 	memset(oc.max_target, 0xff, 32);	/* impose no ceiling; pool policy governs */
 	oc.min_extranonce_size = SV2_PROXY_MIN_EXTRANONCE;
 	if (!sv2_encode_open_extended_channel(buf, sizeof(buf), &plen, &oc) ||
@@ -4162,7 +4338,8 @@ static bool sv2_proxy_open(proxy_instance_t *proxi, connsock_t *cs)
 			proxi->diff = diff_from_target(ok.target);
 			if (proxi->diff < 1)
 				proxi->diff = 1;
-			sp->target_diff = proxi->diff;
+			sp->target_diff = sp->open_diff = proxi->diff;
+			sp->last_rx = time(NULL);
 			LOGNOTICE("SV2 proxy %d channel %u diff=%.1f",
 				  proxi->id, sp->channel_id, proxi->diff);
 			return true;
@@ -4561,6 +4738,7 @@ static void sv2_proxy_send_job(proxy_instance_t *proxi, struct sv2_proxy_job *jo
 
 	sv2_proxy_activate_job(sp, job);
 	ni->sv2_diff = job->diff;
+	ni->sv2_chan_gen = sp->chan_gen;
 	proxi->diff = job->diff;
 	ni->coinb1len = job->coinb1len;
 	ni->coinbase1 = ckalloc(job->coinb1len * 2 + 1);
@@ -4763,8 +4941,10 @@ unlock:
 /* Encode and send an upstream SubmitSharesExtended for a downstream share that
  * met the upstream target. val is the stratifier's share doc (jobid=our notify
  * id64, nonce2=full extranonce, ntime, nonce, version_mask). */
-static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
-				   int64_t client_id)
+/* Send a share upstream. NULL when it was sent: us is then the ledger's, which
+ * settles it. Otherwise why it was not, and us is still the caller's. */
+static const char *sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
+					  int64_t client_id, upstream_share_t *us)
 {
 	struct sv2_proxy *sp = proxi->sv2p;
 	gdata_t *gdata = ckpool.gdata;
@@ -4775,20 +4955,24 @@ static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
 	uint8_t nonce2bin[32];
 	double job_diff = 0;
 	int64_t jobid = 0;
+	struct sv2_pending_share *settled = NULL;
+	uint64_t chan_gen = 0;
 	uint8_t pbuf[128];
 	size_t plen = 0;
+	double ignored;
+	bool sent;
 	int en_len;
 
 	if (!sp || !sp->channel_open)
-		return;
+		return "dropped: upstream dead";
 	if (!yyjson_mut_obj_get_int64(&jobid, val, "jobid"))
-		return;
+		return "dropped: internal error";
 	nonce2 = yyjson_mut_get_str(yyjson_mut_obj_get(val, "nonce2"));
 	ntime_s = yyjson_mut_get_str(yyjson_mut_obj_get(val, "ntime"));
 	nonce_s = yyjson_mut_get_str(yyjson_mut_obj_get(val, "nonce"));
 	yyjson_mut_obj_get_uint32(&version_mask, val, "version_mask");
 	if (!nonce2 || !ntime_s || !nonce_s)
-		return;
+		return "dropped: internal error";
 
 	/* Map our notify id64 → upstream U32 job_id + base nVersion. The hash is
 	 * keyed with HASH_ADD_I64 (8-byte key), so it must be found with
@@ -4799,14 +4983,23 @@ static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
 		upstream_job = (uint32_t)yyjson_mut_get_uint(yyjson_mut_doc_get_root(ni->jobid));
 		sscanf(ni->bbversion, "%x", &base_version);
 		job_diff = ni->sv2_diff;
+		chan_gen = ni->sv2_chan_gen;
 	}
 	mutex_unlock(&gdata->notify_lock);
 	if (!ni) {
 		LOGNOTICE("SV2 proxy %d submit: no notify for jobid %"PRId64,
 			  proxi->id, jobid);
-		return;
+		return "dropped: job aged out";
 	}
 
+	/* Held to the end: the channel must not be renewed between checking
+	 * the job is one of its own and sending, and shares must go out in
+	 * sequence. */
+	mutex_lock(&sp->send_lock);
+	if (chan_gen != sp->chan_gen || !sp->channel_open) {
+		mutex_unlock(&sp->send_lock);
+		return "dropped: job of an earlier upstream channel";
+	}
 	/*
 	 * Stratifier packs en1var‖en2 as "nonce2". The channel hole is
 	 * pad_zeros ‖ en1var ‖ en2 (= channel size U); the leading pad is
@@ -4823,7 +5016,8 @@ static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
 		    total > (int)sizeof(sub.extranonce) || padlen < 0) {
 			LOGNOTICE("SV2 proxy %d submit: extranonce pad=%d var+en2=%d channel=%u",
 				  proxi->id, padlen, en_len, sp->extranonce_size);
-			return;
+			mutex_unlock(&sp->send_lock);
+			return "dropped: internal error";
 		}
 		memset(&sub, 0, sizeof(sub));
 		hex2bin(nonce2bin, nonce2, en_len);
@@ -4831,9 +5025,7 @@ static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
 		sub.extranonce_len = (uint8_t)total;
 	}
 	sub.base.channel_id = sp->channel_id;
-	mutex_lock(&sp->send_lock);
 	seq = sub.base.sequence_number = sp->next_seq++;
-	mutex_unlock(&sp->send_lock);
 	sub.base.job_id = upstream_job;
 	sub.base.nonce = strtoul(nonce_s, NULL, 16);
 	sub.base.ntime = strtoul(ntime_s, NULL, 16);
@@ -4841,30 +5033,33 @@ static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
 	 * matching how the stratifier built the header it validated. */
 	sub.base.version = base_version | version_mask;
 
-	if (!sv2_encode_submit_shares_extended(pbuf, sizeof(pbuf), &plen, &sub))
-		return;
+	if (!sv2_encode_submit_shares_extended(pbuf, sizeof(pbuf), &plen, &sub)) {
+		mutex_unlock(&sp->send_lock);
+		return "dropped: internal error";
+	}
 	/* Publish before sending: the receive thread can acknowledge immediately. */
-	mutex_lock(&sp->send_lock);
-	if (!sv2_proxy_track_share(sp, seq, job_diff, client_id, time(NULL))) {
+	if (!sv2_proxy_track_share(sp, seq, job_diff, client_id, time(NULL), us)) {
+		shutdown(proxi->cs.fd, SHUT_RDWR);
 		mutex_unlock(&sp->send_lock);
 		LOGWARNING("SV2 proxy %d share response limit reached, reconnecting", proxi->id);
+		return "dropped: upstream not answering";
+	}
+	sent = __sv2_proxy_send(sp, proxi->cs.fd, SV2_MSG_SUBMIT_SHARES_EXTENDED, true,
+				pbuf, plen);
+	if (!sent) {
+		sv2_proxy_reject_share(sp, seq, "dropped: upstream connection lost", &ignored,
+				       time(NULL), &settled);
 		shutdown(proxi->cs.fd, SHUT_RDWR);
-		return;
 	}
 	mutex_unlock(&sp->send_lock);
-	if (!sv2_proxy_send(proxi, &proxi->cs, SV2_MSG_SUBMIT_SHARES_EXTENDED, true,
-			    pbuf, plen)) {
-		double ignored;
-
-		mutex_lock(&sp->send_lock);
-		sv2_proxy_reject_share(sp, seq, &ignored, time(NULL));
-		mutex_unlock(&sp->send_lock);
-		shutdown(proxi->cs.fd, SHUT_RDWR);
+	sv2_settle_shares(settled);
+	if (!sent)
 		LOGNOTICE("SV2 proxy %d failed to send share seq %u", proxi->id, seq);
-		return;
+	else {
+		LOGINFO("SV2 proxy %d submitted share seq %u job %u ver %08x", proxi->id,
+			seq, upstream_job, sub.base.version);
 	}
-	LOGINFO("SV2 proxy %d submitted share seq %u job %u ver %08x", proxi->id,
-		seq, upstream_job, sub.base.version);
+	return NULL;
 }
 
 /* A share on a custom (job declaration) job may be a block, which we submit
@@ -4951,6 +5146,64 @@ static bool sv2_proxy_new_prefix(struct sv2_proxy *sp,
 	mutex_unlock(&sp->send_lock);
 	sv2_proxy_job_clear(&dropped);
 	return had_pending;
+}
+
+/* A SubmitShares.Success or .Error on sp, accounted to proxi. They differ only
+ * for the old channel of a renewal. */
+static void sv2_proxy_share_answer(proxy_instance_t *proxi, struct sv2_proxy *sp,
+				   const uint8_t msg_type, const uint8_t *pay, const uint32_t pl)
+{
+	struct sv2_pending_share *settled = NULL;
+	struct sv2_submit_shares_success ok;
+	struct sv2_submit_shares_error err;
+	double diff = 0;
+	bool valid;
+
+	if (msg_type == SV2_MSG_SUBMIT_SHARES_SUCCESS) {
+		if (!sv2_decode_submit_shares_success(pay, pl, &ok))
+			return;
+		mutex_lock(&sp->send_lock);
+		valid = sv2_proxy_accept_batch(sp, &ok, time(NULL), &settled);
+		mutex_unlock(&sp->send_lock);
+		sv2_settle_shares(settled);
+		if (!valid) {
+			LOGNOTICE("SV2 proxy %d SubmitShares.Success last_seq=%u accepted=%u matches no shares sent, reconnecting",
+				  proxi->id, ok.last_sequence_number, ok.new_submits_accepted_count);
+			sp->want_reconnect = true;
+			return;
+		}
+		/* Account outside send_lock: account_shares takes proxy_lock. */
+		account_shares(proxi, (double)ok.new_shares_sum, true);
+		LOGINFO("SV2 proxy %d SubmitShares.Success last_seq=%u accepted=%u sum=%"PRIu64,
+			proxi->id, ok.last_sequence_number, ok.new_submits_accepted_count,
+			ok.new_shares_sum);
+		return;
+	}
+	if (!sv2_decode_submit_shares_error(pay, pl, &err))
+		return;
+	{
+		/* Upstream controlled, and lands in the sharelog */
+		char reason[SV2_MAX_STR_LEN + 1];
+		int i;
+
+		snprintf(reason, sizeof(reason), "%s", err.error_code[0] ? err.error_code : "rejected");
+		for (i = 0; reason[i]; i++) {
+			if (reason[i] < 0x20 || reason[i] > 0x7e)
+				reason[i] = '?';
+		}
+		mutex_lock(&sp->send_lock);
+		valid = err.channel_id == sp->channel_id &&
+			sv2_proxy_reject_share(sp, err.sequence_number, reason, &diff,
+					       time(NULL), &settled);
+		mutex_unlock(&sp->send_lock);
+		sv2_settle_shares(settled);
+		LOGNOTICE("SV2 proxy %d SubmitShares.Error seq=%u: %s",
+			  proxi->id, err.sequence_number, reason);
+	}
+	if (valid)
+		account_shares(proxi, diff, false);
+	else
+		sp->want_reconnect = true;
 }
 
 /* Dispatch one decrypted server→client frame, translating the SV2 mining flow
@@ -5187,45 +5440,10 @@ static void sv2_proxy_handle_frame(proxy_instance_t *proxi, const uint8_t *frame
 			sv2_jdc_custom_dropped("SetExtranoncePrefix");
 		break;
 	}
-	case SV2_MSG_SUBMIT_SHARES_SUCCESS: {
-		struct sv2_submit_shares_success ok;
-		bool valid;
-
-		if (!sv2_decode_submit_shares_success(pay, pl, &ok))
-			break;
-		mutex_lock(&sp->send_lock);
-		valid = sv2_proxy_accept_batch(sp, &ok, time(NULL));
-		mutex_unlock(&sp->send_lock);
-		if (!valid) {
-			sp->want_reconnect = true;
-			break;
-		}
-		/* Account outside send_lock: account_shares takes proxy_lock. */
-		account_shares(proxi, (double)ok.new_shares_sum, true);
-		LOGINFO("SV2 proxy %d SubmitShares.Success last_seq=%u accepted=%u sum=%"PRIu64,
-			proxi->id, ok.last_sequence_number, ok.new_submits_accepted_count,
-			ok.new_shares_sum);
+	case SV2_MSG_SUBMIT_SHARES_SUCCESS:
+	case SV2_MSG_SUBMIT_SHARES_ERROR:
+		sv2_proxy_share_answer(proxi, sp, fr.msg_type, pay, pl);
 		break;
-	}
-	case SV2_MSG_SUBMIT_SHARES_ERROR: {
-		struct sv2_submit_shares_error err;
-		double diff = 0;
-		bool found;
-
-		if (!sv2_decode_submit_shares_error(pay, pl, &err))
-			break;
-		mutex_lock(&sp->send_lock);
-		found = err.channel_id == sp->channel_id &&
-			sv2_proxy_reject_share(sp, err.sequence_number, &diff, time(NULL));
-		mutex_unlock(&sp->send_lock);
-		if (found)
-			account_shares(proxi, diff, false);
-		else
-			sp->want_reconnect = true;
-		LOGNOTICE("SV2 proxy %d SubmitShares.Error seq=%u: %s",
-			  proxi->id, err.sequence_number, err.error_code);
-		break;
-	}
 	case SV2_MSG_RECONNECT: {
 		struct sv2_reconnect rc;
 
@@ -5251,6 +5469,20 @@ static void sv2_proxy_handle_frame(proxy_instance_t *proxi, const uint8_t *frame
 
 /* Read available socket bytes and dispatch every complete frame. Returns false
  * on fatal error (caller drops + reconnects). cs->sem held by caller. */
+/* Dispatch every complete frame in the reassembly buffer */
+static bool sv2_proxy_frames(proxy_instance_t *proxi)
+{
+	uint8_t *plain;
+	size_t plainlen;
+	int rc;
+
+	while ((rc = sv2_rx_next(proxi->sv2p, &plain, &plainlen)) == 1) {
+		sv2_proxy_handle_frame(proxi, plain, plainlen);
+		dealloc(plain);
+	}
+	return rc == 0;
+}
+
 static bool sv2_proxy_service(proxy_instance_t *proxi, connsock_t *cs)
 {
 	struct sv2_proxy *sp = proxi->sv2p;
@@ -5259,27 +5491,19 @@ static bool sv2_proxy_service(proxy_instance_t *proxi, connsock_t *cs)
 
 	if (!sp)
 		return false;
-	/* Blocking socket, called after EPOLLIN: one read returns what is
-	 * available; partial frames persist in rx across wakeups. */
-	r = read(cs->fd, rbuf, sizeof(rbuf));
+	/* Called after EPOLLIN: one read returns what is available; partial
+	 * frames persist in rx across wakeups. Never waits, as the event may
+	 * be for the socket a renewal has just replaced. */
+	r = recv(cs->fd, rbuf, sizeof(rbuf), MSG_DONTWAIT);
+	if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+		return true;
 	if (r < 1)
 		return false;
+	sp->last_rx = time(NULL);
 	if (!sv2_rx_append(sp, rbuf, (size_t)r))
 		return false;
-	while (42) {
-		uint8_t *plain = NULL;
-		size_t plainlen = 0;
-		int rc = sv2_rx_next(sp, &plain, &plainlen);
-
-		if (rc == 1) {
-			sv2_proxy_handle_frame(proxi, plain, plainlen);
-			dealloc(plain);
-			continue;
-		}
-		if (rc == -1)
-			return false;
-		break;
-	}
+	if (!sv2_proxy_frames(proxi))
+		return false;
 
 	mutex_lock(&sp->send_lock);
 	if (sp->unanswered && time(NULL) - sp->last_share_response >= SV2_PROXY_ACK_TIMEOUT)
@@ -5350,7 +5574,10 @@ static bool sv2_proxy_service(proxy_instance_t *proxi, connsock_t *cs)
 			sp->last_update = now;
 			memset(&uc, 0, sizeof(uc));
 			uc.channel_id = sp->channel_id;
-			uc.nominal_hash_rate = (float)(hr > 0 ? hr : 0);
+			/* Never take back what the channel was opened for */
+			uc.nominal_hash_rate = (float)MAX(hr, proxi->sv2_nominal);
+			if (!(uc.nominal_hash_rate > 0))
+				uc.nominal_hash_rate = 0;
 			memset(uc.maximum_target, 0xff, 32);	/* impose no ceiling */
 			if (sv2_encode_update_channel(pbuf, sizeof(pbuf), &plen, &uc))
 				sv2_proxy_send(proxi, cs, SV2_MSG_UPDATE_CHANNEL, true,
@@ -5358,6 +5585,300 @@ static bool sv2_proxy_service(proxy_instance_t *proxi, connsock_t *cs)
 		}
 	}
 	return true;
+}
+
+/* Seconds an SV2 upstream may say nothing before it is taken for dead. Jobs
+ * come at least every 30 seconds or so. */
+#define SV2_SILENCE_SECS	90
+
+static void sv2_age_proxy(proxy_instance_t *proxi, const time_t now,
+			  struct sv2_pending_share **settled)
+{
+	struct sv2_proxy *sp = proxi->sv2p;
+	bool hangup = false;
+
+	if (!proxi->sv2 || !sp)
+		return;
+	/* A sender stuck on a full socket holds it: next time */
+	if (mutex_trylock(&sp->send_lock))
+		return;
+	if (sp->channel_open) {
+		if (sv2_proxy_age(sp, now, settled)) {
+			LOGNOTICE("SV2 proxy %d:%d left shares unanswered for %d s, reconnecting",
+				  proxi->id, proxi->subid, SV2_PROXY_ACK_TIMEOUT);
+			hangup = true;
+		} else if (proxi->alive && now - sp->last_rx >= SV2_SILENCE_SECS) {
+			LOGNOTICE("SV2 proxy %d:%d silent for %ld s, reconnecting",
+				  proxi->id, proxi->subid, (long)(now - sp->last_rx));
+			sp->last_rx = now;
+			hangup = true;
+		}
+		/* proxy_recv sees the hangup */
+		if (hangup && proxi->cs.fd > 0)
+			shutdown(proxi->cs.fd, SHUT_RDWR);
+	}
+	mutex_unlock(&sp->send_lock);
+}
+
+/* Settle shares left unanswered by the SV2 upstreams of proxy and its
+ * subproxies, as age_shares() does for the others */
+static void sv2_age_shares(proxy_instance_t *proxy, const time_t now)
+{
+	struct sv2_pending_share *settled = NULL;
+	proxy_instance_t *subproxy, *tmp;
+
+	mutex_lock(&proxy->proxy_lock);
+	HASH_ITER(sh, proxy->subproxies, subproxy, tmp)
+		sv2_age_proxy(subproxy, now, &settled);
+	mutex_unlock(&proxy->proxy_lock);
+	sv2_settle_shares(settled);
+}
+
+/* PPS Mais Brasil: renewal of a rental's channel.
+ *
+ * An upstream that sets its difficulty from the share rate takes it down within
+ * a minute of a rental pausing, and only a channel it opens starts at the
+ * difficulty of the hashrate declared: an UpdateChannel does not raise it, and
+ * it refuses a second channel on the connection even after closing the first.
+ * So when rental shares come back, open another connection and put it in the
+ * place of the old one within the same subproxy. Miners keep their connection
+ * and extranonce, which do not depend on the channel's prefix (it is in
+ * coinb1), and get a clean job at the new difficulty. */
+
+/* Seconds between renewals of one connection, doubled each time up to the
+ * most while they come within RENEW_RESET of each other, so a rental too
+ * small for the declared hashrate does not keep changing channel */
+#define RENEW_MIN	20
+#define RENEW_MAX	640
+#define RENEW_RESET	120
+/* Seconds to wait for answers to the shares sent on the old channel */
+#define RENEW_LINGER	10
+
+struct sv2_renewal {
+	int id;
+	int subid;
+};
+
+/* Exchange the connections of two instances, both open. Every lock but
+ * send_lock of b held by the caller, b being nobody else's. */
+static void sv2_swap_channels(proxy_instance_t *a, proxy_instance_t *b)
+{
+	struct sv2_proxy *sa = a->sv2p, *sb = b->sv2p;
+	const size_t len = sizeof(struct sv2_proxy) - SV2_PROXY_STATE_OFS;
+	char *tmp = ckalloc(len);
+	struct epoll_event event;
+	double diff = a->diff;
+	int fd;
+
+	mutex_lock(&sa->send_lock);
+	if (a->cs.fd > 0)
+		epoll_ctl(a->epfd, EPOLL_CTL_DEL, a->cs.fd, NULL);
+	memcpy(tmp, (char *)sa + SV2_PROXY_STATE_OFS, len);
+	memcpy((char *)sa + SV2_PROXY_STATE_OFS, (char *)sb + SV2_PROXY_STATE_OFS, len);
+	memcpy((char *)sb + SV2_PROXY_STATE_OFS, tmp, len);
+	sa->layout_gen++;
+	sa->chan_gen++;
+	fd = a->cs.fd;
+	a->cs.fd = b->cs.fd;
+	b->cs.fd = fd;
+	a->diff = b->diff;
+	b->diff = diff;
+	event.events = EPOLLIN | EPOLLRDHUP;
+	event.data.ptr = a;
+	if (unlikely(epoll_ctl(a->epfd, EPOLL_CTL_ADD, a->cs.fd, &event) == -1)) {
+		LOGERR("Failed to epoll_ctl add in sv2_swap_channels");
+		shutdown(a->cs.fd, SHUT_RDWR);
+	}
+	mutex_unlock(&sa->send_lock);
+	free(tmp);
+}
+
+static void sv2_linger(proxy_instance_t *proxi, proxy_instance_t *old)
+{
+	const time_t end = time(NULL) + RENEW_LINGER;
+	struct sv2_proxy *sp = old->sv2p;
+	uint8_t rbuf[8192], *plain;
+	struct sv2_frame fr;
+	size_t plainlen;
+	int r;
+
+	while (sp->pending && !sp->want_reconnect && time(NULL) < end) {
+		while ((r = sv2_rx_next(sp, &plain, &plainlen)) == 1) {
+			if (sv2_decode_header(plain, plainlen, &fr) &&
+			    !(fr.extension_type & SV2_EXTENSION_MASK) &&
+			    (fr.msg_type == SV2_MSG_SUBMIT_SHARES_SUCCESS ||
+			     fr.msg_type == SV2_MSG_SUBMIT_SHARES_ERROR))
+				sv2_proxy_share_answer(proxi, sp, fr.msg_type,
+						       plain + SV2_FRAME_HEADER_LEN, fr.msg_length);
+			dealloc(plain);
+		}
+		if (r < 0)
+			break;
+		if (!sp->pending)
+			break;
+		if (wait_read_select(old->cs.fd, 1) < 1)
+			continue;
+		r = recv(old->cs.fd, rbuf, sizeof(rbuf), MSG_DONTWAIT);
+		if (r < 1 || !sv2_rx_append(sp, rbuf, (size_t)r))
+			break;
+	}
+}
+
+static void *sv2_renew(void *arg)
+{
+	struct sv2_renewal *ren = (struct sv2_renewal *)arg;
+	struct sv2_pending_share *settled = NULL;
+	gdata_t *gdata = ckpool.gdata;
+	proxy_instance_t *parent, *proxi, *fresh;
+	bool open = false, swapped = false;
+	double old_diff = 0;
+	connsock_t *cs;
+
+	pthread_detach(pthread_self());
+	rename_proc("sv2renew");
+
+	fresh = ckzalloc(sizeof(*fresh));
+	fresh->id = ren->id;
+	fresh->subid = ren->subid;
+	cs = &fresh->cs;
+	cs->fd = -1;
+	parent = proxy_by_id(gdata, ren->id);
+	proxi = parent ? subproxy_by_id(parent, ren->subid) : NULL;
+	if (!proxi)
+		goto out;
+	/* A retired instance is kept PROXY_RETIRE_SECS, much longer than
+	 * this takes to copy */
+	fresh->parent = parent;
+	fresh->url = strdup(proxi->url);
+	fresh->auth = strdup(proxi->auth);
+	fresh->sv2 = true;
+	fresh->sv2_nominal = proxi->sv2_nominal;
+	memcpy(fresh->sv2_authority, proxi->sv2_authority, 32);
+
+	if (extract_sockaddr(fresh->url, &cs->url, &cs->port))
+		cs->fd = connect_socket(cs->url, cs->port);
+	if (cs->fd > 0) {
+		keep_sockalive(cs->fd);
+		open = sv2_proxy_connect(fresh, cs);
+	}
+	if (!open) {
+		LOGWARNING("Rental channel renewal on proxy %d:%d failed: no new SV2 connection, staying on the old one (rental ramp)",
+			   ren->id, ren->subid);
+		goto out;
+	}
+
+	proxi = subproxy_by_id(parent, ren->subid);
+	if (!proxi)
+		goto out;
+	/* Never posted again when the connection is retired meanwhile */
+	if (cksem_mswait(&proxi->cs.sem, 5000) < 0)
+		goto out;
+	if (!proxi->alive || proxi->disabled || !proxi->sv2p || !proxi->sv2p->channel_open)
+		LOGNOTICE("Rental channel renewal on proxy %d:%d: the connection is gone", ren->id, ren->subid);
+	else if (proxi->nonce2len != fresh->nonce2len ||
+		 proxi->clients_per_proxy != fresh->clients_per_proxy ||
+		 proxi->sv2p->extranonce_size != fresh->sv2p->extranonce_size ||
+		 proxi->sv2p->pad_len != fresh->sv2p->pad_len) {
+		/* What miners were given does not fit: they have to reconnect */
+		LOGWARNING("Rental channel renewal on proxy %d:%d: the new channel has another extranonce layout, dropping the connection for a new one",
+			   ren->id, ren->subid);
+		shutdown(proxi->cs.fd, SHUT_RDWR);
+	} else {
+		old_diff = proxi->sv2p->target_diff;
+		sv2_swap_channels(proxi, fresh);
+		swapped = true;
+		LOGWARNING("Rental channel renewed on proxy %d:%d: upstream diff %.0f -> %.0f",
+			   ren->id, ren->subid, old_diff, proxi->diff);
+		/* The first job usually comes with the channel */
+		if (!sv2_proxy_frames(proxi) || proxi->sv2p->want_reconnect)
+			shutdown(proxi->cs.fd, SHUT_RDWR);
+	}
+	cksem_post(&proxi->cs.sem);
+
+	if (swapped) {
+		sv2_linger(proxi, fresh);
+		mutex_lock(&fresh->sv2p->send_lock);
+		__sv2_settle_all(fresh->sv2p, "dropped: upstream channel renewed", &settled);
+		mutex_unlock(&fresh->sv2p->send_lock);
+		sv2_settle_shares(settled);
+	}
+out:
+	if (parent) {
+		mutex_lock(&parent->proxy_lock);
+		proxi = __subproxy_by_id(parent, ren->subid);
+		if (proxi)
+			proxi->renewing = false;
+		mutex_unlock(&parent->proxy_lock);
+	}
+	if (cs->fd > 0)
+		Close(cs->fd);
+	if (fresh->sv2p) {
+		sv2_proxy_reset(fresh);
+		mutex_destroy(&fresh->sv2p->send_lock);
+		free(fresh->sv2p);
+	}
+	free(fresh->enonce1);
+	free(fresh->enonce1bin);
+	free(fresh->url);
+	free(fresh->auth);
+	free(cs->url);
+	free(cs->port);
+	free(fresh);
+	free(ren);
+	return NULL;
+}
+
+/* Whether to renew now, recording it when so. The parent's proxy_lock held. */
+static bool __sv2_renew_due(proxy_instance_t *proxi, const time_t now)
+{
+	const struct sv2_proxy *sp = proxi->sv2p;
+
+	if (!proxi->sv2 || !sp || proxi->sv2_nominal <= 0 || !proxi->alive || proxi->disabled ||
+	    proxi->renewing)
+		return false;
+	/* No better off with a new one */
+	if (sp->target_diff >= sp->open_diff && proxi->diff >= sp->open_diff)
+		return false;
+	if (proxi->last_renew) {
+		const time_t since = now - proxi->last_renew;
+
+		if (since < proxi->renew_gap)
+			return false;
+		if (since >= proxi->renew_gap + RENEW_RESET)
+			proxi->renew_gap = RENEW_MIN;
+		else
+			proxi->renew_gap = MIN(proxi->renew_gap * 2, RENEW_MAX);
+	} else
+		proxi->renew_gap = RENEW_MIN;
+	proxi->last_renew = now;
+	proxi->renewing = true;
+	return true;
+}
+
+/* The stratifier has a rental share below what the upstream credits */
+static void rental_renew(gdata_t *gdata, const char *buf)
+{
+	proxy_instance_t *parent, *proxi;
+	struct sv2_renewal *ren;
+	int id = 0, subid = 0;
+	pthread_t pth;
+	bool due;
+
+	if (sscanf(buf, "rentalrenew=%d:%d", &id, &subid) != 2 || !subid)
+		return;
+	parent = proxy_by_id(gdata, id);
+	if (!parent)
+		return;
+	mutex_lock(&parent->proxy_lock);
+	proxi = __subproxy_by_id(parent, subid);
+	due = proxi && __sv2_renew_due(proxi, time(NULL));
+	mutex_unlock(&parent->proxy_lock);
+	if (!due)
+		return;
+	ren = ckalloc(sizeof(*ren));
+	ren->id = id;
+	ren->subid = subid;
+	create_pthread(&pth, sv2_renew, ren);
 }
 #endif /* HAVE_SV2 */
 
@@ -5497,6 +6018,11 @@ out:
 	return ret;
 }
 
+#ifdef HAVE_SV2
+/* Seconds without trying a rental_url again after it failed */
+#define RENTAL_URL_RETRY	300
+#endif
+
 static void *proxy_recruit(void *arg)
 {
 	proxy_instance_t *proxy, *parent = (proxy_instance_t *)arg;
@@ -5519,8 +6045,31 @@ retry:
 		mutex_unlock(&parent->proxy_lock);
 		return NULL;
 	}
-	proxy = create_subproxy(gdata, parent, parent->url, parent->baseurl);
-	alive = proxy_alive(proxy, &proxy->cs, false);
+	alive = false;
+#ifdef HAVE_SV2
+	/* PPS Mais Brasil: subproxies of an entry with a rental_url connect
+	 * there. When that fails they use its own url as they would without
+	 * one, with the ramp, and it is not tried again for a while. */
+	if (parent->rental_url && time(NULL) >= parent->rental_retry) {
+		const int backoff = parent->backoff;
+
+		proxy = create_subproxy(gdata, parent, parent->rental_url, parent->baseurl);
+		alive = proxy_alive(proxy, &proxy->cs, false);
+		if (!alive) {
+			/* Says nothing about the parent's own url */
+			parent->backoff = backoff;
+			LOGWARNING("Proxy %d: rental_url connection failed, using %s for rentals (rental ramp) and not trying it again for %d s",
+				   parent->id, parent->url, RENTAL_URL_RETRY);
+			parent->rental_retry = time(NULL) + RENTAL_URL_RETRY;
+			store_proxy(gdata, proxy);
+		}
+	}
+	if (!alive)
+#endif
+	{
+		proxy = create_subproxy(gdata, parent, parent->url, parent->baseurl);
+		alive = proxy_alive(proxy, &proxy->cs, false);
+	}
 	if (!alive) {
 		LOGNOTICE("Subproxy failed proxy_alive testing");
 		store_proxy(gdata, proxy);
@@ -5738,6 +6287,9 @@ static void *proxy_recv(void *arg)
 		/* Similary with shares older than 2 mins without response,
 		 * which get the verdict "timeout" */
 		age_shares(gdata, now);
+#ifdef HAVE_SV2
+		sv2_age_shares(proxi, now);
+#endif
 
 		cs = NULL;
 		/* If we don't get an update within 10 minutes the upstream pool
@@ -5750,7 +6302,15 @@ static void *proxy_recv(void *arg)
 			if (proxi->sv2)
 				etimeout = 90000;
 #endif
+#ifdef HAVE_SV2
+			/* In slices, for the shares of SV2 subproxies to be
+			 * aged while all upstreams are quiet */
+			while (!(ret = epoll_wait(epfd, &event, 1, MIN(etimeout, 5000))) &&
+			       (etimeout -= 5000) > 0)
+				sv2_age_shares(proxi, time(NULL));
+#else
 			ret = epoll_wait(epfd, &event, 1, etimeout);
+#endif
 		}
 		if (likely(ret > 0)) {
 			subproxy = event.data.ptr;
@@ -6719,6 +7279,10 @@ retry:
 		send_unix_msg(umsg->sockd, "pong");
 	} else if (cmdmatch(buf, "recruit")) {
 		recruit_subproxy(gdata, buf);
+	} else if (cmdmatch(buf, "rentalrenew")) {
+#ifdef HAVE_SV2
+		rental_renew(gdata, buf);
+#endif
 	} else if (cmdmatch(buf, "dropproxy")) {
 		drop_proxy(gdata, buf);
 	} else {
@@ -6832,6 +7396,16 @@ static proxy_instance_t *__add_proxy(gdata_t *gdata, const int id)
 		 */
 		LOGWARNING("Proxy %d has a jds entry but its url %s carries no SV2 authority "
 			   "key — mining only, no job declaration to this pool", id, proxy->url);
+	}
+	if (proxy_rental_url(id)) {
+		proxy_instance_t rental = {.id = id, .url = (char *)proxy_rental_url(id)};
+
+		if (proxy_parse_sv2_url(&rental) && rental.sv2) {
+			proxy->rental_url = strdup(rental.url);
+			memcpy(proxy->rental_authority, rental.sv2_authority, 32);
+		} else
+			LOGWARNING("Proxy %d: rental_url %s is not a Stratum V2 URL with an authority key, ignored: rentals use %s",
+				   id, rental.url, proxy->url);
 	}
 #endif
 	HASH_ADD_INT(gdata->proxies, id, proxy);
