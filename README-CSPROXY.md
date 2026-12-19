@@ -52,8 +52,10 @@ upstream rejection is debited at `w`.
   `ushares`/`urejected`. Every other line has `forwarded:true`.
 - A share rejected locally gets no verdict line. A stale share that is forwarded on the
   chance the upstream still takes it was rejected locally, so it gets none either.
-- With an SV2 upstream (not used by this pool) answers are not matched per share; the verdict
-  is written as sent: `uresult:true`, `"uerror":"sv2: not tracked per share"`.
+- With an SV2 upstream the verdict is the upstream's too, see
+  [Verdicts of an SV2 upstream](#verdicts-of-an-sv2-upstream). Reasons of its own:
+  `dropped: job of an earlier upstream channel`, `dropped: upstream channel renewed`,
+  `dropped: upstream not answering` and `timeout: ambiguous batch answer`.
 
 `users/<username>` gets two counters per user and per worker, appended after all existing
 fields, in the same units as `shares`: `ushares` (sum of the `diff`, the upstream
@@ -121,6 +123,61 @@ built-in table, so list every service:
 Do not pin a rental high with `d=`: at `d=10000000` the upstream sees a twentieth of the share
 rate it would see at 500000, so the ramp is slower or never starts to rise, and each share is
 billed at 10000000 meanwhile. A pin does not follow the upstream up either.
+
+### Rentals on a Stratum V2 upstream
+
+The ramp needs minutes of rented hashrate at a difficulty below the rental's. An upstream that
+starts a V2 channel at the difficulty of the hashrate declared when opening it, as Braiins Pool
+does, makes that unnecessary. Needs a build with `./configure --enable-sv2`.
+
+| key | where | meaning |
+|---|---|---|
+| `rental_url` | entry of `proxy` | `stratum2+tcp://host:port/<authority key>` for the subproxies (`0:N`, N > 0) of this entry, with its `auth`. `0:0`, and so every miner that is not a rental, stays on `url`. |
+| `rental_nominal_hashrate` | top level | hashrate in h/s declared when opening the V2 channel of a subproxy, e.g. `25e15`. `0` (default) declares none. Never declared lower afterwards. It also applies to the subproxies of an entry whose `url` is itself V2. |
+
+Without `rental_url` subproxies connect to `url` as before. A `rental_url` that is not a V2 URL
+with an authority key, or a build without V2, is ignored with a warning. Subproxies opened for
+room, when `0:0` is full, connect to `rental_url` as well. Proxies added at run time have none.
+
+**When V2 fails**: if the connection, handshake or channel open fails, the subproxy is opened on
+`url` instead, where the rental ramp applies, and `rental_url` is not tried for 300 seconds
+(`rental_url connection failed`, at warning). A rental on the V1 subproxy stays there until that
+connection drops. A V2 connection that dies later is replaced the same way, V2 first.
+
+**Renewal**: such an upstream takes the difficulty down when the rental pauses (Braiins: by 4
+after about a minute, and again every 30 seconds), and only a new channel is started high again.
+When a rental share arrives below the rental's need and the channel was opened higher than it is
+now, the proxy opens another connection and puts it in the place of the old one in the same
+subproxy: miners keep their connection and get a new, clean job (`Rental channel renewed`, at
+warning). One at a time, at least 20 seconds apart, doubling up to 640 while they keep being
+needed. Shares sent on the old connection are still given their answers, for up to 10 seconds;
+a share on an old job that arrives after the change is dropped, with its verdict, as the new
+channel knows nothing of the job. If the new channel has another extranonce layout the miners
+cannot keep theirs: the subproxy is dropped and rentals are told to reconnect. The ramp is
+started by the same share and goes on being the safety net: if renewals fail or do not help it
+gives up as described above.
+
+A `rental_nominal_hashrate` far above what is rented makes the upstream start higher than the
+rental's shares can hold: it then falls, and is renewed only once below the rental's need.
+
+#### Verdicts of an SV2 upstream
+
+`SubmitShares.Error` names the share rejected: `uresult:false` with its text.
+`SubmitShares.Success` does not name shares. It gives a count and the highest sequence number
+accepted, which is not a cumulative acknowledgement: a lower one may still be rejected. So
+confirmations are counted, and a share is `uresult:true` only once the count equals the number
+of unsettled shares up to that sequence number, or of all unsettled shares. Until then the
+verdict is held back, usually for the rejection that tells which one it was not.
+
+After 120 seconds a share without an answer is `uresult:false`, `"uerror":"timeout"`, and the
+connection is replaced. If by then `k` of `m` shares were confirmed without it ever being known
+which, the upstream having left some unanswered: when all `m` are of one worker at one
+difficulty, `k` are `true` and the rest time out, so the sum is right though not necessarily the
+share; otherwise all `m` are `false` (`timeout: ambiguous batch answer`). A share is therefore
+never credited beyond what the upstream confirmed, and may in that case go uncredited. A lost
+connection makes everything held `false` (`dropped: upstream connection lost`).
+
+An SV2 connection silent for 90 seconds is taken for dead.
 
 ### Fail-closed upstream work
 
